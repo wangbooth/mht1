@@ -13,7 +13,7 @@ const HEX_PATTERN_LEN: usize = 96;
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 /// 查找 WeChat 进程 PID
-fn find_wechat_pid() -> Option<u32> {
+pub(super) fn find_wechat_pid() -> Option<u32> {
     let proc_dir = std::fs::read_dir("/proc").ok()?;
     for entry in proc_dir.flatten() {
         let name = entry.file_name();

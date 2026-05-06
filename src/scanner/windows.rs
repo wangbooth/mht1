@@ -25,7 +25,7 @@ const HEX_PATTERN_LEN: usize = 96;
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 /// 查找 Weixin.exe 进程 PID
-fn find_wechat_pid() -> Option<u32> {
+pub(super) fn find_wechat_pid() -> Option<u32> {
     // SAFETY: CreateToolhelp32Snapshot 标准 Windows API
     let snap = unsafe {
         CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?

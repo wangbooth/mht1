@@ -257,3 +257,46 @@ fn detect_db_dir_impl() -> Option<PathBuf> {
 fn detect_db_dir_impl() -> Option<PathBuf> {
     None
 }
+
+/// 通过运行中的 WeChat 进程定位它实际打开的 db_storage 目录。
+///
+/// 比 `auto_detect_db_dir` 更可靠：当机器上同时存在多个 WeChat container
+/// （例如 `xinWeChat` + `xinWeChat2` 双开场景），mtime 排序无法判断哪个
+/// 才是当前进程对应的；而 lsof 直接告诉我们这个 PID 打开了哪些文件。
+///
+/// 实现：调 `lsof -p <pid> -F n` 拿进程的所有文件名，正则找 `/db_storage/`
+/// 子串，取它前面的路径作为 db_storage 目录。
+///
+/// macOS only — Linux 上同样可以用 `/proc/<pid>/fd` 实现，目前未做。
+#[cfg(target_os = "macos")]
+pub fn detect_db_dir_from_pid(pid: u32) -> Option<PathBuf> {
+    let output = std::process::Command::new("lsof")
+        .args(["-p", &pid.to_string(), "-F", "n"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let s = String::from_utf8_lossy(&output.stdout);
+    const STORAGE_MARKER: &str = "/db_storage/";
+    const STORAGE_SEGMENT: &str = "/db_storage";
+
+    for line in s.lines() {
+        // `lsof -F n` 把每个 fd 的文件名输出到一行，前缀是 'n'
+        let path_str = line.strip_prefix('n').unwrap_or(line);
+        if let Some(idx) = path_str.find(STORAGE_MARKER) {
+            let storage_dir = PathBuf::from(&path_str[..idx + STORAGE_SEGMENT.len()]);
+            if storage_dir.is_dir() {
+                return Some(storage_dir);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_db_dir_from_pid(_pid: u32) -> Option<PathBuf> {
+    // TODO Linux: parse /proc/<pid>/maps or scan /proc/<pid>/fd
+    None
+}

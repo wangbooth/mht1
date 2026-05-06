@@ -34,9 +34,29 @@ pub fn cmd_init(force: bool) -> Result<()> {
     }
 
     // Step 1: 检测 db_dir
+    // 优先通过运行中进程的 lsof 反查：双开场景（xinWeChat + xinWeChat2）下
+    // mtime 自动检测会跑偏到错误的账号目录，导致 0/N 密钥匹配。PID 反查
+    // 直接告诉我们这个进程打开的是哪个 db_storage。
     println!("检测微信数据目录...");
-    let db_dir = config::auto_detect_db_dir()
-        .context("未能自动检测到微信数据目录\n请手动编辑 config.json 中的 db_dir 字段")?;
+    let db_dir = match scanner::find_wechat_pid() {
+        Some(pid) => match config::detect_db_dir_from_pid(pid) {
+            Some(d) => {
+                println!("通过进程 PID {} 定位到数据目录", pid);
+                d
+            }
+            None => {
+                println!("通过 PID 未能定位（lsof 输出无 db_storage），回退 mtime 自动检测");
+                config::auto_detect_db_dir().context(
+                    "未能自动检测到微信数据目录\n请手动编辑 config.json 中的 db_dir 字段",
+                )?
+            }
+        },
+        None => {
+            println!("未找到 WeChat 进程（pgrep 失败），回退 mtime 自动检测");
+            config::auto_detect_db_dir()
+                .context("未能自动检测到微信数据目录\n请手动编辑 config.json 中的 db_dir 字段")?
+        }
+    };
     println!("找到数据目录: {}", db_dir.display());
 
     // Step 2: 扫描密钥（需要 root/sudo）

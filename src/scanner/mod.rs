@@ -20,6 +20,19 @@ pub struct KeyEntry {
     pub salt: String,
 }
 
+/// 查找正在运行的 WeChat 进程 PID（macOS / Linux 用 pgrep / /proc，Windows 用 EnumProcesses）。
+/// 调用方在 init 流程里用它定位实际打开的 db_storage 目录（见 config::detect_db_dir_from_pid）。
+pub fn find_wechat_pid() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    return macos::find_wechat_pid().map(|p| p as u32);
+    #[cfg(target_os = "linux")]
+    return linux::find_wechat_pid();
+    #[cfg(target_os = "windows")]
+    return windows::find_wechat_pid();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    None
+}
+
 /// 从进程内存中扫描所有 SQLCipher 密钥
 ///
 /// 需要以 root/Administrator 权限运行

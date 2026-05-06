@@ -78,7 +78,7 @@ extern "C" {
 }
 
 /// 查找 WeChat 进程的 PID
-fn find_wechat_pid() -> Option<libc::pid_t> {
+pub(super) fn find_wechat_pid() -> Option<libc::pid_t> {
     // 使用 pgrep -x WeChat 查找（与 C 版本一致）
     let output = std::process::Command::new("pgrep")
         .args(["-x", "WeChat"])
