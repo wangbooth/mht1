@@ -56,6 +56,8 @@ pub struct Names {
     pub msg_db_keys: Vec<String>,
     /// username -> contact.verify_flag（0=真人，非 0 通常为公众号/服务号/认证账号）
     pub verify_flags: HashMap<String, i64>,
+    /// username -> contact.alias（用户自设的"微信号"短号；只收录非空值）
+    pub aliases: HashMap<String, String>,
 }
 
 impl Names {
@@ -74,12 +76,13 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
     let path = db.get("contact/contact.db").await?;
     let mut map = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
     if let Some(p) = path {
         let p2 = p.clone();
-        let rows: Vec<(String, String, String, i64)> = tokio::task::spawn_blocking(move || {
+        let rows: Vec<(String, String, String, i64, String)> = tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
             let mut stmt = conn.prepare(
-                "SELECT username, nick_name, remark, verify_flag FROM contact"
+                "SELECT username, nick_name, remark, verify_flag, alias FROM contact"
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -87,17 +90,21 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
                     row.get::<_, String>(1).unwrap_or_default(),
                     row.get::<_, String>(2).unwrap_or_default(),
                     row.get::<_, i64>(3).unwrap_or(0),
+                    row.get::<_, String>(4).unwrap_or_default(),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, anyhow::Error>(rows)
         }).await??;
 
-        for (uname, nick, remark, vf) in rows {
+        for (uname, nick, remark, vf, alias) in rows {
             let display = if !remark.is_empty() { remark }
                 else if !nick.is_empty() { nick }
                 else { uname.clone() };
             verify_flags.insert(uname.clone(), vf);
+            if !alias.is_empty() {
+                aliases.insert(uname.clone(), alias);
+            }
             map.insert(uname, display);
         }
     }
@@ -106,7 +113,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .map(|u| (format!("{:x}", md5::compute(u.as_bytes())), u.clone()))
         .collect();
 
-    Ok(Names { map, md5_to_uname, msg_db_keys: Vec::new(), verify_flags })
+    Ok(Names { map, md5_to_uname, msg_db_keys: Vec::new(), verify_flags, aliases })
 }
 
 /// 查询最近会话列表
@@ -362,7 +369,17 @@ pub async fn q_search(
 pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Result<Value> {
     let mut contacts: Vec<Value> = names.map.iter()
         .filter(|(u, _)| !u.starts_with("gh_") && !u.starts_with("biz_"))
-        .map(|(u, d)| json!({ "username": u, "display": d }))
+        .map(|(u, d)| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("username".to_string(), Value::String(u.clone()));
+            obj.insert("display".to_string(), Value::String(d.clone()));
+            // 微信号（用户自设短号）：未设置时输出 null，方便下游区分"没设"和"空字符串"
+            obj.insert(
+                "alias".to_string(),
+                names.aliases.get(u).map(|a| Value::String(a.clone())).unwrap_or(Value::Null),
+            );
+            Value::Object(obj)
+        })
         .collect();
 
     if let Some(q) = query {
@@ -370,6 +387,7 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Res
         contacts.retain(|c| {
             c["display"].as_str().map(|s| s.to_lowercase().contains(&low)).unwrap_or(false)
             || c["username"].as_str().map(|s| s.to_lowercase().contains(&low)).unwrap_or(false)
+            || c["alias"].as_str().map(|s| s.to_lowercase().contains(&low)).unwrap_or(false)
         });
     }
 

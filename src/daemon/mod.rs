@@ -67,6 +67,7 @@ async fn async_run() -> Result<()> {
             md5_to_uname: HashMap::new(),
             msg_db_keys: Vec::new(),
             verify_flags: HashMap::new(),
+            aliases: HashMap::new(),
         }
     });
     let mut names = names_raw;
