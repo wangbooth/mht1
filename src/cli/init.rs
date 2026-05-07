@@ -111,6 +111,12 @@ pub fn cmd_init(force: bool) -> Result<()> {
     std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)
         .context("写入 config.json 失败")?;
     println!("配置已保存: {}", config_path.display());
+
+    // 切号后老 daemon 还在内存里缓着老配置/老密钥，必须 stop 才能让新配置生效。
+    // daemon 自己不监听 config 变化，所以这步必须由 init 主动做（详见
+    // docs/known-issues-fork.md §3.3）。
+    super::daemon_cmd::stop_daemon_silently();
+
     println!("初始化完成，可以使用 wx sessions / wx history 等命令了");
 
     Ok(())

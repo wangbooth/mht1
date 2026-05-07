@@ -64,6 +64,58 @@ fn cmd_stop() -> Result<()> {
     Ok(())
 }
 
+/// 静默停止正在跑的 daemon，给"换配置前清理"场景用（如 `wx init --force`）。
+///
+/// 行为和 `cmd_stop` 区别：
+/// - daemon 未运行直接返回，不打印"未运行"
+/// - kill 失败只 warn 不返回错误（init 主流程不该被这里阻塞）
+/// - 输出走 stderr，让 init 的主输出干净
+///
+/// 必须在 `wx init --force` 写完新配置之后调用：daemon 内存里缓的是老配置/老
+/// 密钥，不主动 stop 的话下一条 `wx` 命令仍会用老 daemon，造成 `wx whoami`
+/// 显示 daemon vs process 不一致。
+pub fn stop_daemon_silently() {
+    let pid_path = config::pid_path();
+    if !pid_path.exists() {
+        return;
+    }
+
+    let pid: u32 = match std::fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+    {
+        Some(p) => p,
+        None => return,
+    };
+
+    #[cfg(unix)]
+    {
+        let ret = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if ret == 0 {
+            eprintln!("[init] 已停止旧 wx-daemon (PID {})，新配置将在下条 wx 命令时生效", pid);
+        } else {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::ESRCH {
+                eprintln!(
+                    "[init] 警告：未能停止 wx-daemon (PID {}, errno {})；\
+                     新配置可能不会立即生效，请手动 `wx daemon stop`",
+                    pid, errno,
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .output();
+    }
+
+    let _ = std::fs::remove_file(config::sock_path());
+    let _ = std::fs::remove_file(&pid_path);
+}
+
 fn cmd_logs(follow: bool, lines: usize) -> Result<()> {
     let log_path = config::log_path();
     if !log_path.exists() {
