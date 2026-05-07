@@ -114,6 +114,8 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    /// 返回 daemon 当前服务的账号（从 db_dir 路径解析的 wxid + alias + display）
+    Whoami,
 }
 
 

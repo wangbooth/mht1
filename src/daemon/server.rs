@@ -231,5 +231,11 @@ async fn dispatch(
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Whoami => {
+            match query::q_whoami(&names_arc).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
     }
 }

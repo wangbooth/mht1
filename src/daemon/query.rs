@@ -58,6 +58,10 @@ pub struct Names {
     pub verify_flags: HashMap<String, i64>,
     /// username -> contact.alias（用户自设的"微信号"短号；只收录非空值）
     pub aliases: HashMap<String, String>,
+    /// daemon 当前服务的账号 wxid（从 db_dir 路径解析），None 表示路径不规范无法提取
+    pub self_username: Option<String>,
+    /// daemon 当前服务的 db_storage 路径（来自 config.json，方便 whoami 输出）
+    pub db_dir: std::path::PathBuf,
 }
 
 impl Names {
@@ -113,7 +117,15 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .map(|u| (format!("{:x}", md5::compute(u.as_bytes())), u.clone()))
         .collect();
 
-    Ok(Names { map, md5_to_uname, msg_db_keys: Vec::new(), verify_flags, aliases })
+    Ok(Names {
+        map,
+        md5_to_uname,
+        msg_db_keys: Vec::new(),
+        verify_flags,
+        aliases,
+        self_username: None,
+        db_dir: std::path::PathBuf::new(),
+    })
 }
 
 /// 查询最近会话列表
@@ -366,6 +378,24 @@ pub async fn q_search(
 }
 
 /// 查询联系人
+/// 返回 daemon 当前服务的账号信息
+///
+/// `wxid` 来自启动时对 `cfg.db_dir` 的路径解析（见 `config::extract_wxid_from_db_dir`）。
+/// `alias` / `display` 通过 wxid 反查 contact 表（self 通常作为 local_type=1 的记录
+/// 出现在 contact 表里）。如果路径解析失败或者 self 不在 contact 表里，对应字段为 null。
+pub async fn q_whoami(names: &Names) -> Result<Value> {
+    let wxid = names.self_username.as_deref();
+    let alias = wxid.and_then(|u| names.aliases.get(u).map(String::as_str));
+    let display = wxid.and_then(|u| names.map.get(u).map(String::as_str));
+
+    Ok(json!({
+        "wxid": wxid,
+        "alias": alias,
+        "display": display,
+        "db_dir": names.db_dir.to_string_lossy(),
+    }))
+}
+
 pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Result<Value> {
     let mut contacts: Vec<Value> = names.map.iter()
         .filter(|(u, _)| !u.starts_with("gh_") && !u.starts_with("biz_"))

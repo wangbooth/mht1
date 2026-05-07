@@ -68,10 +68,14 @@ async fn async_run() -> Result<()> {
             msg_db_keys: Vec::new(),
             verify_flags: HashMap::new(),
             aliases: HashMap::new(),
+            self_username: None,
+            db_dir: std::path::PathBuf::new(),
         }
     });
     let mut names = names_raw;
     names.msg_db_keys = msg_db_keys;
+    names.self_username = config::extract_wxid_from_db_dir(&cfg.db_dir);
+    names.db_dir = cfg.db_dir.clone();
 
     let _ = db.get("session/session.db").await;
     let _ = db.get("sns/sns.db").await;

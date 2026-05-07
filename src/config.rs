@@ -300,3 +300,86 @@ pub fn detect_db_dir_from_pid(_pid: u32) -> Option<PathBuf> {
     // TODO Linux: parse /proc/<pid>/maps or scan /proc/<pid>/fd
     None
 }
+
+/// 从 db_dir 路径里反推当前账号的 wxid（contact.db 里的 username 列）
+///
+/// db_dir 形如 `.../xwechat_files/<username>_<4位hex>/db_storage`：
+/// - WeChat 4.x 给每个账号目录都加了一个 4 位 hex 后缀（每次新登录可能变）
+/// - `<username>` 部分对新号是 `wxid_xxxxxxx`，对老号是用户自定义短号
+/// - 后缀本身**不是** username 的一部分，剥掉后得到的字符串和 contact 表里的
+///   `username` 列完全一致
+///
+/// 启发式：取路径上层目录名，如果末尾是 `_<4 ASCII hex>` 就剥掉。匹配失败时
+/// 原样保留（兜底覆盖一些可能没有后缀的旧布局）。
+pub fn extract_wxid_from_db_dir(db_dir: &Path) -> Option<String> {
+    let account_dir = db_dir.parent()?;
+    let raw = account_dir.file_name()?.to_str()?;
+    Some(strip_hex4_suffix(raw).to_string())
+}
+
+fn strip_hex4_suffix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len >= 5
+        && bytes[len - 5] == b'_'
+        && bytes[len - 4..].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        &s[..len - 5]
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_wxid_handles_new_id_with_hex_suffix() {
+        let p = PathBuf::from("/Users/x/Library/Containers/com.tencent.xinWeChat2/Data/Documents/xwechat_files/wxid_gkhcxp7mp5y722_04de/db_storage");
+        assert_eq!(extract_wxid_from_db_dir(&p).as_deref(), Some("wxid_gkhcxp7mp5y722"));
+    }
+
+    #[test]
+    fn extract_wxid_handles_legacy_id_with_hex_suffix() {
+        let p = PathBuf::from("/foo/xwechat_files/wangbaomi_5857/db_storage");
+        assert_eq!(extract_wxid_from_db_dir(&p).as_deref(), Some("wangbaomi"));
+    }
+
+    #[test]
+    fn extract_wxid_strips_uppercase_hex_suffix() {
+        let p = PathBuf::from("/foo/wxid_abc_FFFF/db_storage");
+        assert_eq!(extract_wxid_from_db_dir(&p).as_deref(), Some("wxid_abc"));
+    }
+
+    #[test]
+    fn extract_wxid_keeps_non_hex_4_suffix() {
+        // 末尾是 _xxxx 但不是 hex → 不剥
+        let p = PathBuf::from("/foo/wxid_zzzz/db_storage");
+        assert_eq!(extract_wxid_from_db_dir(&p).as_deref(), Some("wxid_zzzz"));
+    }
+
+    #[test]
+    fn extract_wxid_keeps_hex_suffix_of_wrong_length() {
+        // 5 位 hex 不剥，3 位也不剥
+        let p1 = PathBuf::from("/foo/wxid_abc_12345/db_storage");
+        assert_eq!(extract_wxid_from_db_dir(&p1).as_deref(), Some("wxid_abc_12345"));
+        let p2 = PathBuf::from("/foo/wxid_abc_123/db_storage");
+        assert_eq!(extract_wxid_from_db_dir(&p2).as_deref(), Some("wxid_abc_123"));
+    }
+
+    #[test]
+    fn extract_wxid_returns_none_for_root() {
+        // 路径太短，没有上层目录
+        assert!(extract_wxid_from_db_dir(Path::new("/")).is_none());
+        assert!(extract_wxid_from_db_dir(Path::new("")).is_none());
+    }
+
+    #[test]
+    fn extract_wxid_returns_none_for_db_storage_at_root() {
+        // parent 存在但 file_name 不存在的边界 case
+        let p = PathBuf::from("/db_storage");
+        // parent 是 "/"，"/" 没有 file_name → None
+        assert!(extract_wxid_from_db_dir(&p).is_none());
+    }
+}

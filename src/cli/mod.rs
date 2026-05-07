@@ -15,6 +15,7 @@ pub mod favorites;
 pub mod sns_notifications;
 pub mod sns_feed;
 pub mod sns_search;
+pub mod whoami;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -245,6 +246,12 @@ enum Commands {
         #[command(subcommand)]
         cmd: DaemonCommands,
     },
+    /// 显示当前账号：daemon 服务的账号 vs WeChat 进程实际登录的账号（详见 docs/account-switching.md）
+    Whoami {
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -305,5 +312,6 @@ fn dispatch(cli: Cli) -> Result<()> {
             sns_search::cmd_sns_search(keyword, limit, since, until, user, json)
         }
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
+        Commands::Whoami { json } => whoami::cmd_whoami(json),
     }
 }
