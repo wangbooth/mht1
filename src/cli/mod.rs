@@ -16,6 +16,7 @@ pub mod sns_notifications;
 pub mod sns_feed;
 pub mod sns_search;
 pub mod whoami;
+pub mod has_changes;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -252,6 +253,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Check if session.db has changed since a given mtime (for polling)
+    HasChanges {
+        /// Previous session_mtime value (nanosecond unix epoch). Omit for first call.
+        #[arg(long)]
+        since: Option<u64>,
+        /// Output JSON (default YAML)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -313,5 +323,6 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Whoami { json } => whoami::cmd_whoami(json),
+        Commands::HasChanges { since, json } => has_changes::cmd_has_changes(since, json),
     }
 }
