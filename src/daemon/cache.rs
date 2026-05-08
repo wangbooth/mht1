@@ -190,6 +190,16 @@ impl DbCache {
         self.save_persistent().await;
         Ok(Some(out_path))
     }
+
+    /// Lightweight stat-only check on session.db + WAL.
+    /// Does NOT trigger decryption — safe for high-frequency polling.
+    pub fn session_mtime(&self) -> u64 {
+        let session_path = self.db_dir.join("session").join("session.db");
+        let wal_path = wal_path_for(&session_path);
+        let db_mt = mtime_nanos(&session_path);
+        let wal_mt = if wal_path.exists() { mtime_nanos(&wal_path) } else { 0 };
+        db_mt.max(wal_mt)
+    }
 }
 
 pub(super) fn mtime_nanos(path: &Path) -> u64 {

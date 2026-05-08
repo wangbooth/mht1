@@ -237,5 +237,16 @@ async fn dispatch(
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        HasChanges { last_session_mtime } => {
+            let current_mtime = db.session_mtime();
+            let changed = match last_session_mtime {
+                None => true,
+                Some(last) => current_mtime != last,
+            };
+            Response::ok(serde_json::json!({
+                "changed": changed,
+                "session_mtime": current_mtime,
+            }))
+        }
     }
 }

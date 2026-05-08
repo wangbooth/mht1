@@ -116,6 +116,11 @@ pub enum Request {
     },
     /// 返回 daemon 当前服务的账号（从 db_dir 路径解析的 wxid + alias + display）
     Whoami,
+    /// 轻量级 stat-only 检查 session.db 是否有变化（不触发解密，适合高频轮询）
+    HasChanges {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_session_mtime: Option<u64>,
+    },
 }
 
 
