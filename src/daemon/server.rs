@@ -177,8 +177,14 @@ async fn dispatch(
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Contacts { query, limit } => {
-            match query::q_contacts(&names_arc, query.as_deref(), limit).await {
+        Contacts { query, limit, label_filters } => {
+            match query::q_contacts(&names_arc, query.as_deref(), limit, label_filters.as_deref()).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Labels => {
+            match query::q_labels(&names_arc).await {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
             }

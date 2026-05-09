@@ -70,6 +70,8 @@ async fn async_run() -> Result<()> {
             aliases: HashMap::new(),
             self_username: None,
             db_dir: std::path::PathBuf::new(),
+            labels: HashMap::new(),
+            contact_labels: HashMap::new(),
         }
     });
     let mut names = names_raw;

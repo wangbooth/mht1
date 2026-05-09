@@ -62,6 +62,10 @@ pub struct Names {
     pub self_username: Option<String>,
     /// daemon 当前服务的 db_storage 路径（来自 config.json，方便 whoami 输出）
     pub db_dir: std::path::PathBuf,
+    /// label_id -> (label_name, sort_order) from contact_label table
+    pub labels: HashMap<i64, (String, i64)>,
+    /// username -> list of label IDs (parsed from extra_buffer protobuf field 30)
+    pub contact_labels: HashMap<String, Vec<i64>>,
 }
 
 impl Names {
@@ -75,18 +79,99 @@ impl Names {
     }
 }
 
+/// Read a protobuf varint from `buf` starting at `pos`.
+/// Returns (value, new_pos) or None if buf is too short.
+fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut result: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        if pos >= buf.len() {
+            return None;
+        }
+        let byte = buf[pos];
+        pos += 1;
+        result |= ((byte & 0x7F) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some((result, pos));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+/// Extract the label-ID string from a contact's extra_buffer protobuf blob.
+/// Field 30, wire type 2 (length-delimited) contains a UTF-8 string of
+/// comma-separated label IDs like "3,12,24".
+fn extract_label_ids_from_extra_buffer(buf: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let (tag, new_pos) = read_varint(buf, pos)?;
+        pos = new_pos;
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+
+        match wire_type {
+            0 => {
+                // Varint: skip
+                let (_, new_pos) = read_varint(buf, pos)?;
+                pos = new_pos;
+            }
+            1 => {
+                // 64-bit: skip 8 bytes
+                pos += 8;
+                if pos > buf.len() { return None; }
+            }
+            2 => {
+                // Length-delimited
+                let (len, new_pos) = read_varint(buf, pos)?;
+                pos = new_pos;
+                let len = len as usize;
+                if pos + len > buf.len() { return None; }
+                if field_number == 30 {
+                    let s = std::str::from_utf8(&buf[pos..pos + len]).ok()?;
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+                pos += len;
+            }
+            5 => {
+                // 32-bit: skip 4 bytes
+                pos += 4;
+                if pos > buf.len() { return None; }
+            }
+            _ => {
+                // Unknown wire type, bail
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Parse a comma-separated label ID string into a Vec of i64.
+fn parse_label_id_string(s: &str) -> Vec<i64> {
+    s.split(',')
+        .filter_map(|part| part.trim().parse::<i64>().ok())
+        .collect()
+}
+
 /// 加载联系人缓存（从 contact/contact.db）
 pub async fn load_names(db: &DbCache) -> Result<Names> {
     let path = db.get("contact/contact.db").await?;
     let mut map = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut labels: HashMap<i64, (String, i64)> = HashMap::new();
+    let mut contact_labels: HashMap<String, Vec<i64>> = HashMap::new();
     if let Some(p) = path {
         let p2 = p.clone();
-        let rows: Vec<(String, String, String, i64, String)> = tokio::task::spawn_blocking(move || {
+        let rows: Vec<(String, String, String, i64, String, Vec<u8>)> = tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
             let mut stmt = conn.prepare(
-                "SELECT username, nick_name, remark, verify_flag, alias FROM contact"
+                "SELECT username, nick_name, remark, verify_flag, alias, extra_buffer FROM contact"
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -95,19 +180,54 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
                     row.get::<_, String>(2).unwrap_or_default(),
                     row.get::<_, i64>(3).unwrap_or(0),
                     row.get::<_, String>(4).unwrap_or_default(),
+                    row.get::<_, Vec<u8>>(5).unwrap_or_default(),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, anyhow::Error>(rows)
         }).await??;
 
-        for (uname, nick, remark, vf, alias) in rows {
+        // Load labels in a separate blocking task (same DB path)
+        let p3 = p.clone();
+        let label_rows: Vec<(i64, String, i64)> = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&p3).context("打开 contact.db (labels)")?;
+            let mut stmt = match conn.prepare(
+                "SELECT label_id_, label_name_, sort_order_ FROM contact_label ORDER BY sort_order_"
+            ) {
+                Ok(s) => s,
+                Err(_) => return Ok::<_, anyhow::Error>(Vec::new()), // table may not exist
+            };
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1).unwrap_or_default(),
+                    row.get::<_, i64>(2).unwrap_or(0),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        }).await??;
+
+        for (id, name, sort_order) in label_rows {
+            labels.insert(id, (name, sort_order));
+        }
+
+        for (uname, nick, remark, vf, alias, extra_buf) in rows {
             let display = if !remark.is_empty() { remark }
                 else if !nick.is_empty() { nick }
                 else { uname.clone() };
             verify_flags.insert(uname.clone(), vf);
             if !alias.is_empty() {
                 aliases.insert(uname.clone(), alias);
+            }
+            // Parse label IDs from extra_buffer protobuf field 30
+            if !extra_buf.is_empty() {
+                if let Some(label_str) = extract_label_ids_from_extra_buffer(&extra_buf) {
+                    let ids = parse_label_id_string(&label_str);
+                    if !ids.is_empty() {
+                        contact_labels.insert(uname.clone(), ids);
+                    }
+                }
             }
             map.insert(uname, display);
         }
@@ -125,6 +245,8 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         aliases,
         self_username: None,
         db_dir: std::path::PathBuf::new(),
+        labels,
+        contact_labels,
     })
 }
 
@@ -396,9 +518,48 @@ pub async fn q_whoami(names: &Names) -> Result<Value> {
     }))
 }
 
-pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Result<Value> {
+pub async fn q_contacts(
+    names: &Names,
+    query: Option<&str>,
+    limit: usize,
+    label_filters: Option<&[String]>,
+) -> Result<Value> {
+    // Resolve label filters to label IDs (support both name partial match and numeric ID)
+    let label_id_filters: Option<Vec<i64>> = label_filters.map(|filters| {
+        let mut ids = Vec::new();
+        for f in filters {
+            // Try numeric ID first
+            if let Ok(id) = f.parse::<i64>() {
+                ids.push(id);
+            } else {
+                // Partial match on label name (case-insensitive)
+                let low = f.to_lowercase();
+                for (&id, (name, _)) in &names.labels {
+                    if name.to_lowercase().contains(&low) && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids
+    });
+
     let mut contacts: Vec<Value> = names.map.iter()
         .filter(|(u, _)| !u.starts_with("gh_") && !u.starts_with("biz_"))
+        .filter(|(u, _)| {
+            // Apply label filter if specified (OR matching: contact has any of the requested labels)
+            if let Some(ref filter_ids) = label_id_filters {
+                if filter_ids.is_empty() {
+                    return false; // filter specified but no matching label found
+                }
+                match names.contact_labels.get(*u) {
+                    Some(contact_ids) => filter_ids.iter().any(|fid| contact_ids.contains(fid)),
+                    None => false,
+                }
+            } else {
+                true
+            }
+        })
         .map(|(u, d)| {
             let mut obj = serde_json::Map::new();
             obj.insert("username".to_string(), Value::String(u.clone()));
@@ -408,6 +569,15 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Res
                 "alias".to_string(),
                 names.aliases.get(u).map(|a| Value::String(a.clone())).unwrap_or(Value::Null),
             );
+            // Labels: resolve IDs to names
+            let label_names: Vec<Value> = names.contact_labels.get(u)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| names.labels.get(id).map(|(n, _)| Value::String(n.clone())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            obj.insert("labels".to_string(), Value::Array(label_names));
             Value::Object(obj)
         })
         .collect();
@@ -428,6 +598,34 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Res
     let total = contacts.len();
     contacts.truncate(limit);
     Ok(json!({ "contacts": contacts, "total": total }))
+}
+
+/// List all labels with contact counts.
+pub async fn q_labels(names: &Names) -> Result<Value> {
+    // Build label_id -> count of contacts
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    for ids in names.contact_labels.values() {
+        for id in ids {
+            *counts.entry(*id).or_insert(0) += 1;
+        }
+    }
+
+    let mut label_list: Vec<Value> = names.labels.iter()
+        .map(|(&id, (name, sort_order))| {
+            json!({
+                "label_id": id,
+                "label_name": name,
+                "sort_order": sort_order,
+                "contact_count": counts.get(&id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    // Sort by sort_order (as stored in the contact_label table)
+    label_list.sort_by_key(|v| v["sort_order"].as_i64().unwrap_or(0));
+
+    let total = label_list.len();
+    Ok(json!({ "labels": label_list, "total": total }))
 }
 
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────

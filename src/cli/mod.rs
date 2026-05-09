@@ -3,6 +3,7 @@ pub mod sessions;
 pub mod history;
 pub mod search;
 pub mod contacts;
+pub mod labels;
 pub mod export;
 pub mod daemon_cmd;
 pub mod transport;
@@ -99,9 +100,18 @@ enum Commands {
         /// 按名字过滤
         #[arg(short = 'q', long)]
         query: Option<String>,
+        /// 按标签过滤（名称模糊匹配或 ID，可多次指定，OR 匹配）
+        #[arg(short = 'l', long = "label", value_name = "LABEL")]
+        label_filters: Vec<String>,
         /// 显示数量
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看联系人标签列表
+    Labels {
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -299,7 +309,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Search { keyword, chats, limit, since, until, msg_type, json } => {
             search::cmd_search(keyword, chats, limit, since, until, msg_type, json)
         }
-        Commands::Contacts { query, limit, json } => contacts::cmd_contacts(query, limit, json),
+        Commands::Contacts { query, label_filters, limit, json } => contacts::cmd_contacts(query, label_filters, limit, json),
+        Commands::Labels { json } => labels::cmd_labels(json),
         Commands::Export { chat, since, until, limit, format, output } => {
             export::cmd_export(chat, since, until, limit, format, output)
         }

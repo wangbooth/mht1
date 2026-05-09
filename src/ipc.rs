@@ -42,7 +42,12 @@ pub enum Request {
         query: Option<String>,
         #[serde(default = "default_limit_50")]
         limit: usize,
+        /// Filter by label name (partial match) or label ID; OR matching
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_filters: Option<Vec<String>>,
     },
+    /// List all friend labels with contact counts
+    Labels,
     Unread {
         #[serde(default = "default_limit_20")]
         limit: usize,
