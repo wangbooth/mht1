@@ -1864,7 +1864,7 @@ pub async fn q_sns_notifications(
     }).await??;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (_local_id, ct, _typ, fid, from_u, from_nick, content) in rows {
+    for (local_id, ct, _typ, fid, from_u, from_nick, content) in rows {
         let kind = if content.trim().is_empty() { "like" } else { "comment" };
         let display = if !from_nick.is_empty() {
             from_nick.clone()
@@ -1880,6 +1880,7 @@ pub async fn q_sns_notifications(
             names.display(&feed_author_u)
         };
         out.push(json!({
+            "local_id": local_id,
             "type": kind,
             "time": fmt_time(ct, "%m-%d %H:%M"),
             "timestamp": ct,
