@@ -38,6 +38,17 @@ pub fn cmd_init(force: bool) -> Result<()> {
     // mtime 自动检测会跑偏到错误的账号目录，导致 0/N 密钥匹配。PID 反查
     // 直接告诉我们这个进程打开的是哪个 db_storage。
     println!("检测微信数据目录...");
+    let auto_detect_with_hint = || {
+        config::auto_detect_db_dir().with_context(|| {
+            format!(
+                "未能自动检测到微信数据目录\n\
+                 请编辑配置文件并填写 db_dir 字段:\n  \
+                 {}\n\
+                 （文件不存在则首次保存后自动创建；db_dir 示例: <data_root>\\xwechat_files\\<wxid>\\db_storage）",
+                config_path.display()
+            )
+        })
+    };
     let db_dir = match scanner::find_wechat_pid() {
         Some(pid) => match config::detect_db_dir_from_pid(pid) {
             Some(d) => {
@@ -46,15 +57,12 @@ pub fn cmd_init(force: bool) -> Result<()> {
             }
             None => {
                 println!("通过 PID 未能定位（lsof 输出无 db_storage），回退 mtime 自动检测");
-                config::auto_detect_db_dir().context(
-                    "未能自动检测到微信数据目录\n请手动编辑 config.json 中的 db_dir 字段",
-                )?
+                auto_detect_with_hint()?
             }
         },
         None => {
             println!("未找到 WeChat 进程（pgrep 失败），回退 mtime 自动检测");
-            config::auto_detect_db_dir()
-                .context("未能自动检测到微信数据目录\n请手动编辑 config.json 中的 db_dir 字段")?
+            auto_detect_with_hint()?
         }
     };
     println!("找到数据目录: {}", db_dir.display());
@@ -118,6 +126,19 @@ pub fn cmd_init(force: bool) -> Result<()> {
     super::daemon_cmd::stop_daemon_silently();
 
     println!("初始化完成，可以使用 wx sessions / wx history 等命令了");
+
+    #[cfg(target_os = "macos")]
+    {
+        eprintln!();
+        eprintln!("[macOS] 副作用提示：");
+        eprintln!("   如果你是通过对 /Applications/WeChat.app 做 ad-hoc 重签来让 init 走通的，");
+        eprintln!("   之后 macOS 可能弹 \"微信\" 想访问其他 App 的数据（在微信里打开公众号文章");
+        eprintln!("   时尤其常见）。这是 ad-hoc 重签后 WeChat 的 code identity 变了导致的，");
+        eprintln!("   不是 wx-cli 在读其他 App 数据。");
+        eprintln!("   完整说明：https://github.com/jackwener/wx-cli/blob/main/docs/macos-permission-guide.md#六微信-想访问其他-app-的数据-弹窗");
+        eprintln!("   （如果你的 WeChat 仍是 Apple 官方签名、init 是靠 GUI Terminal + 开发者工具");
+        eprintln!("    授权走通的，则不会出现这个弹窗，可以忽略本提示。）");
+    }
 
     Ok(())
 }
