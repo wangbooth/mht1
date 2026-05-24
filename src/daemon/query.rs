@@ -3829,6 +3829,22 @@ fn insert_media_i64(out: &mut serde_json::Map<String, Value>, key: &str, value: 
     }
 }
 
+fn xml_child_i64<'a, 'input>(node: Node<'a, 'input>, tag: &str) -> Option<i64> {
+    xml_text(xml_child(node, tag)).and_then(|value| value.parse::<i64>().ok())
+}
+
+fn insert_json_string(out: &mut serde_json::Map<String, Value>, key: &str, value: Option<String>) {
+    if let Some(value) = value {
+        out.insert(key.to_string(), Value::String(value));
+    }
+}
+
+fn insert_json_i64(out: &mut serde_json::Map<String, Value>, key: &str, value: Option<i64>) {
+    if let Some(value) = value {
+        out.insert(key.to_string(), Value::from(value));
+    }
+}
+
 /// 从已经定位到的 `<TimelineObject>` 节点里抽 `<mediaList>/<media>` 数组。
 /// 字段名与 artifacts 仓库 `wechat_sns_dump.py::_parse_media` 对齐，
 /// 便于跨实现 diff。缺失字段直接省略（不输出 null），供下游代理图片 / 离线渲染。
@@ -3890,6 +3906,100 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
         .collect()
 }
 
+fn parse_sns_interaction(comment: Node, include_content: bool) -> Option<Value> {
+    let deleted = xml_child_i64(comment, "b_deleted").unwrap_or(0) != 0;
+    if deleted {
+        return None;
+    }
+
+    let username = xml_text(xml_child(comment, "username"))?;
+    if username.is_empty() {
+        return None;
+    }
+
+    let create_time = xml_child_i64(comment, "create_time");
+    let mut out = serde_json::Map::new();
+    out.insert("username".to_string(), Value::String(username));
+    insert_json_string(
+        &mut out,
+        "nickname",
+        xml_text(xml_child(comment, "nickname")),
+    );
+    if include_content {
+        insert_json_string(&mut out, "content", xml_text(xml_child(comment, "content")));
+    }
+    insert_json_i64(&mut out, "create_time", create_time);
+    if let Some(ts) = create_time {
+        out.insert(
+            "time".to_string(),
+            Value::String(fmt_time(ts, "%m-%d %H:%M")),
+        );
+    }
+    insert_json_i64(&mut out, "comment_id", xml_child_i64(comment, "comment_id"));
+    insert_json_i64(
+        &mut out,
+        "comment64_id",
+        xml_child_i64(comment, "comment_64id"),
+    );
+    insert_json_string(
+        &mut out,
+        "ref_username",
+        xml_text(xml_child(comment, "ref_username")),
+    );
+    insert_json_i64(
+        &mut out,
+        "ref_comment_id",
+        xml_child_i64(comment, "ref_comment_id"),
+    );
+    insert_json_i64(
+        &mut out,
+        "ref_comment64_id",
+        xml_child_i64(comment, "ref_comment_64id"),
+    );
+    insert_json_i64(&mut out, "type", xml_child_i64(comment, "type"));
+    insert_json_i64(&mut out, "source", xml_child_i64(comment, "source"));
+    insert_json_i64(
+        &mut out,
+        "is_local_added",
+        xml_child_i64(comment, "is_local_added"),
+    );
+    insert_json_i64(
+        &mut out,
+        "comment_flag",
+        xml_child_i64(comment, "comment_flag"),
+    );
+
+    Some(Value::Object(out))
+}
+
+fn parse_sns_interaction_list(
+    local_extra: Node,
+    list_tag: &str,
+    include_content: bool,
+) -> Vec<Value> {
+    let Some(list) = xml_child(local_extra, list_tag) else {
+        return Vec::new();
+    };
+
+    list.children()
+        .filter(|node| node.is_element() && node.has_tag_name("user_comment"))
+        .filter_map(|node| parse_sns_interaction(node, include_content))
+        .collect()
+}
+
+fn parse_sns_interactions(doc: &Document) -> (Vec<Value>, Vec<Value>) {
+    let Some(local_extra) = doc
+        .descendants()
+        .find(|node| node.has_tag_name("LocalExtraInfo"))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    (
+        parse_sns_interaction_list(local_extra, "like_user_list", false),
+        parse_sns_interaction_list(local_extra, "comment_user_list", true),
+    )
+}
+
 /// 从 `SnsTimeLine.content` 整段 XML 抽 media[]。仅供单测使用 —— 生产路径走
 /// `parse_post_xml`，那边已经把整份 doc parse 一次直接复用 timeline 节点。
 #[cfg(test)]
@@ -3911,6 +4021,8 @@ struct ParsedPost {
     content: String,
     media: Vec<Value>,
     location: String,
+    likes: Vec<Value>,
+    comments: Vec<Value>,
 }
 
 fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> ParsedPost {
@@ -3938,6 +4050,8 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         content: text,
         media: Vec::new(),
         location,
+        likes: Vec::new(),
+        comments: Vec::new(),
     }
 }
 
@@ -3969,6 +4083,7 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         user_name_column.to_string()
     };
     let media = parse_media_from_timeline(timeline);
+    let (likes, comments) = parse_sns_interactions(&doc);
     let location = xml_child(timeline, "location")
         .and_then(|n| n.attribute("poiName"))
         .map(str::to_string)
@@ -3981,6 +4096,8 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         content: text,
         media,
         location,
+        likes,
+        comments,
     }
 }
 
@@ -4000,6 +4117,8 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
         "media_count": p.media.len() as i64,
         "media": p.media,
         "location": p.location,
+        "likes": p.likes,
+        "comments": p.comments,
     })
 }
 
@@ -5110,6 +5229,165 @@ mod sns_tests {
             "<TimelineObject>{}<createTime>{}</createTime><contentDesc>{}</contentDesc>{}{}</TimelineObject>",
             username, create_time, desc, content_object, loc
         )
+    }
+
+    fn empty_names() -> Names {
+        Names {
+            map: HashMap::new(),
+            md5_to_uname: HashMap::new(),
+            msg_db_keys: Vec::new(),
+            biz_msg_db_keys: Vec::new(),
+            verify_flags: HashMap::new(),
+            aliases: HashMap::new(),
+            self_username: None,
+            db_dir: std::path::PathBuf::new(),
+            labels: HashMap::new(),
+            contact_labels: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn sns_feed_output_includes_embedded_likes_and_comments() {
+        let xml = r#"
+<SnsDataItem>
+  <TimelineObject>
+    <username>wxid_author</username>
+    <createTime>1700000100</createTime>
+    <contentDesc>post with interactions</contentDesc>
+  </TimelineObject>
+  <LocalExtraInfo>
+    <like_user_list>
+      <user_comment>
+        <username>wxid_liker</username>
+        <nickname>Alice</nickname>
+        <create_time>1700000110</create_time>
+        <comment_id>11</comment_id>
+        <comment_64id>111</comment_64id>
+        <type>1</type>
+        <source>0</source>
+        <is_local_added>0</is_local_added>
+        <comment_flag>0</comment_flag>
+        <b_deleted>0</b_deleted>
+      </user_comment>
+    </like_user_list>
+    <comment_user_list>
+      <user_comment>
+        <username>wxid_commenter</username>
+        <nickname>Bob</nickname>
+        <content>Nice &amp; useful</content>
+        <create_time>1700000120</create_time>
+        <comment_id>22</comment_id>
+        <comment_64id>222</comment_64id>
+        <ref_username>wxid_liker</ref_username>
+        <ref_comment_id>11</ref_comment_id>
+        <ref_comment_64id>111</ref_comment_64id>
+        <type>2</type>
+        <source>0</source>
+        <is_local_added>0</is_local_added>
+        <comment_flag>0</comment_flag>
+        <b_deleted>0</b_deleted>
+      </user_comment>
+    </comment_user_list>
+  </LocalExtraInfo>
+</SnsDataItem>
+        "#;
+
+        let post = parse_post_xml(42, "", xml);
+        let value = post_to_value(post, &empty_names());
+
+        let likes = value
+            .get("likes")
+            .and_then(Value::as_array)
+            .expect("likes should be included");
+        assert_eq!(likes.len(), 1);
+        assert_eq!(
+            likes[0].get("username").and_then(Value::as_str),
+            Some("wxid_liker")
+        );
+        assert_eq!(
+            likes[0].get("nickname").and_then(Value::as_str),
+            Some("Alice")
+        );
+        assert_eq!(
+            likes[0].get("create_time").and_then(Value::as_i64),
+            Some(1700000110)
+        );
+        assert_eq!(
+            likes[0].get("comment64_id").and_then(Value::as_i64),
+            Some(111)
+        );
+
+        let comments = value
+            .get("comments")
+            .and_then(Value::as_array)
+            .expect("comments should be included");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(
+            comments[0].get("username").and_then(Value::as_str),
+            Some("wxid_commenter")
+        );
+        assert_eq!(
+            comments[0].get("content").and_then(Value::as_str),
+            Some("Nice & useful")
+        );
+        assert_eq!(
+            comments[0].get("ref_username").and_then(Value::as_str),
+            Some("wxid_liker")
+        );
+        assert_eq!(
+            comments[0].get("ref_comment64_id").and_then(Value::as_i64),
+            Some(111)
+        );
+    }
+
+    #[test]
+    fn sns_feed_interactions_skip_deleted_entries() {
+        let xml = r#"
+<SnsDataItem>
+  <TimelineObject>
+    <username>wxid_author</username>
+    <createTime>1700000200</createTime>
+    <contentDesc>post with deleted interactions</contentDesc>
+  </TimelineObject>
+  <LocalExtraInfo>
+    <like_user_list>
+      <user_comment>
+        <username>wxid_deleted_liker</username>
+        <nickname>Deleted</nickname>
+        <create_time>1700000210</create_time>
+        <b_deleted>1</b_deleted>
+      </user_comment>
+      <user_comment>
+        <username>wxid_active_liker</username>
+        <nickname>Active</nickname>
+        <create_time>1700000220</create_time>
+        <b_deleted>0</b_deleted>
+      </user_comment>
+    </like_user_list>
+    <comment_user_list>
+      <user_comment>
+        <username>wxid_deleted_commenter</username>
+        <nickname>Deleted</nickname>
+        <content>removed</content>
+        <create_time>1700000230</create_time>
+        <b_deleted>1</b_deleted>
+      </user_comment>
+    </comment_user_list>
+  </LocalExtraInfo>
+</SnsDataItem>
+        "#;
+
+        let post = parse_post_xml(43, "", xml);
+        let value = post_to_value(post, &empty_names());
+
+        let likes = value.get("likes").and_then(Value::as_array).unwrap();
+        assert_eq!(likes.len(), 1);
+        assert_eq!(
+            likes[0].get("username").and_then(Value::as_str),
+            Some("wxid_active_liker")
+        );
+        let comments = value.get("comments").and_then(Value::as_array).unwrap();
+        assert!(comments.is_empty());
     }
 
     #[test]

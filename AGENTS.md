@@ -26,8 +26,16 @@
 | Windows 代码用 trait method 忘 import trait | `use std::os::windows::process::CommandExt` 等 |
 | `#[cfg(windows)]` 里引用了未定义的函数 | 跨平台 check 会发现 |
 
-## Push 规则
+## 分支与 Push 规则
 
-- remote 名称：`wx-cli`，使用 SSH
-- 每次 commit 后立刻 push
-- 打 tag 用 `git tag vX.Y.Z && git push wx-cli vX.Y.Z`
+- `main` 保持和原版 `jackwener/wx-cli` 一致，只从 `origin/main` fast-forward
+  更新，不承载 DeepMem 定制改动。
+- `deepmem-main` 是 DeepMem 定制主分支，所有 DeepMem 功能和修复最终合入这里。
+- feature / fix 分支从 `deepmem-main` 切出，完成后合回 `deepmem-main`。
+- `deepmem-main` 需要定期合入 `main`，用于吸收原版上游改动；不要 rebase 已发布的
+  `deepmem-main`。
+- remote 名称：
+  - `origin` = 原版 `jackwener/wx-cli`
+  - `deepmem` = DeepMemLabs fork，使用 SSH，push 目标
+- 每次 commit 后立刻 push 到 `deepmem`。
+- 打 tag 用 `git tag vX.Y.Z && git push deepmem vX.Y.Z`。

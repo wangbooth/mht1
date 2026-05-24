@@ -5,6 +5,26 @@
 
 ---
 
+## 分支策略
+
+- `main`：原版镜像分支，只从 `origin/main` fast-forward 更新，不放 DeepMem 定制代码。
+- `deepmem-main`：DeepMem 定制主分支，所有 fork 增量最终合入这里并 push 到
+  `deepmem/deepmem-main`。
+- `deepmem-main` 定期合入 `main`，用于吸收原版上游改动；不要 rebase 已发布的
+  `deepmem-main`。
+
+推荐同步命令：
+
+```bash
+git switch main
+git pull --ff-only origin main
+git switch deepmem-main
+git merge main
+git push deepmem deepmem-main
+```
+
+---
+
 ## 变更总览
 
 | 特性 | 类型 | 涉及文件 |

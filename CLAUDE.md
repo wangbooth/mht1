@@ -38,9 +38,17 @@ brew install mingw-w64   # 提供 x86_64-w64-mingw32-gcc，zstd-sys 等 C 依赖
 
 ## Git 规则
 
-- 每次 commit 后必须 push（`git push wx-cli main`）
+- `main` 只作为原版 `jackwener/wx-cli` 镜像分支，跟踪 `origin/main`。
+- DeepMem 定制主分支是 `deepmem-main`，跟踪 / push 到 `deepmem/deepmem-main`。
+- DeepMem 功能分支从 `deepmem-main` 切出，完成后合回 `deepmem-main`，不要合到
+  `main`。
+- `deepmem-main` 定期合入 `main` 的改动，吸收上游原版更新；已发布的
+  `deepmem-main` 不做 rebase。
+- 每次 commit 后必须 push（`git push deepmem deepmem-main`）
 - 打 tag 前确认 `cargo check` 和 `cargo update --workspace` 都已完成
-- remote 使用 `wx-cli`（SSH），不用 `origin`
+- remote 使用：
+  - `origin` = 原版 `jackwener/wx-cli`
+  - `deepmem` = DeepMemLabs fork，使用 SSH，push 目标
 
 ## 平台兼容性检查清单
 
