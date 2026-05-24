@@ -39,6 +39,13 @@ pub fn ensure_daemon() -> Result<()> {
     if is_alive() {
         return Ok(());
     }
+    if let Some(pid_file) = read_pid_file(&config::pid_path())? {
+        if pid_belongs_to_daemon(&pid_file)? {
+            wait_for_daemon_ready()?;
+            return Ok(());
+        }
+        cleanup_ipc_files();
+    }
     eprintln!("启动 wx-daemon...");
     start_daemon()?;
     Ok(())
@@ -176,16 +183,22 @@ fn start_daemon() -> Result<()> {
         child_pid = child.id();
     }
 
-    // 等待 daemon 就绪（最多 STARTUP_TIMEOUT_SECS 秒）
+    // 先写 pidfile：daemon 预热可能超过 STARTUP_TIMEOUT_SECS。没有 pidfile 时，
+    // 并发客户端会误以为 daemon 不存在并继续 spawn，导致多个进程争用同一个
+    // socket/cache。后续 ensure_daemon() 会看到这个 pidfile 并等待该进程就绪。
+    write_pid_file(child_pid, &exe)?;
+    wait_for_daemon_ready()?;
+    Ok(())
+}
+
+fn wait_for_daemon_ready() -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
         if is_alive() {
-            write_pid_file(child_pid, &exe)?;
             return Ok(());
         }
     }
-
     bail!(
         "wx-daemon 启动超时（>{}s）\n请查看日志: {}",
         STARTUP_TIMEOUT_SECS,

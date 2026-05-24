@@ -67,6 +67,7 @@ pub struct DbCache {
     mtime_file: PathBuf,
     all_keys: HashMap<String, String>, // rel_key -> enc_key(hex)
     inner: Arc<Mutex<HashMap<String, CacheEntry>>>,
+    operation_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl DbCache {
@@ -89,6 +90,7 @@ impl DbCache {
             mtime_file,
             all_keys,
             inner: Arc::new(Mutex::new(HashMap::new())),
+            operation_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         cache.load_persistent().await;
@@ -185,6 +187,15 @@ impl DbCache {
         }
     }
 
+    async fn operation_lock_for(&self, rel_key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.operation_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(rel_key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     /// 获取解密后的数据库路径
     ///
     /// 三种命中路径：
@@ -213,6 +224,9 @@ impl DbCache {
         if !db_path.exists() {
             return Ok(None);
         }
+
+        let operation_lock = self.operation_lock_for(rel_key).await;
+        let _operation_guard = operation_lock.lock().await;
 
         let wal_path = wal_path_for(&db_path);
         let db_mt = mtime_nanos(&db_path);
@@ -280,20 +294,25 @@ impl DbCache {
 
         // Path 3: 主 .db 变了 / 缓存 miss → 全量解密
         let out_path = self.cache_file_path(rel_key);
+        let tmp_path = temp_cache_path(&out_path);
         let t0 = std::time::Instant::now();
         let db_path2 = db_path.clone();
-        let out_path2 = out_path.clone();
+        let tmp_path2 = tmp_path.clone();
         let key_copy = enc_key_bytes;
-        tokio::task::spawn_blocking(move || crypto::full_decrypt(&db_path2, &out_path2, &key_copy))
+        tokio::task::spawn_blocking(move || crypto::full_decrypt(&db_path2, &tmp_path2, &key_copy))
             .await??;
 
         if wal_path.exists() {
-            let out_path3 = out_path.clone();
+            let tmp_path3 = tmp_path.clone();
             let wal_path3 = wal_path.clone();
             let key_copy2 = enc_key_bytes;
-            tokio::task::spawn_blocking(move || wal::apply_wal(&wal_path3, &out_path3, &key_copy2))
+            tokio::task::spawn_blocking(move || wal::apply_wal(&wal_path3, &tmp_path3, &key_copy2))
                 .await??;
         }
+        std::fs::rename(&tmp_path, &out_path).or_else(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        })?;
 
         eprintln!(
             "[cache] 全量解密 {} ({}ms)",
@@ -326,7 +345,11 @@ impl DbCache {
         let session_path = self.db_dir.join("session").join("session.db");
         let wal_path = wal_path_for(&session_path);
         let db_mt = mtime_nanos(&session_path);
-        let wal_mt = if wal_path.exists() { mtime_nanos(&wal_path) } else { 0 };
+        let wal_mt = if wal_path.exists() {
+            mtime_nanos(&wal_path)
+        } else {
+            0
+        };
         db_mt.max(wal_mt)
     }
 }
@@ -347,6 +370,17 @@ fn wal_path_for(db_path: &Path) -> PathBuf {
     let mut name = db_path.file_name().unwrap_or_default().to_os_string();
     name.push("-wal");
     db_path.with_file_name(name)
+}
+
+fn temp_cache_path(out_path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut name = out_path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{}", pid, nanos));
+    out_path.with_file_name(name)
 }
 
 fn hex_to_32bytes(s: &str) -> Result<[u8; 32]> {
@@ -661,6 +695,41 @@ mod tests {
         assert_eq!(
             body, ORIGINAL_CACHED_BYTES,
             "restart + WAL-only change should still reuse cached DB and avoid full_decrypt"
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_locks_are_shared_per_rel_key_only() {
+        let root = unique_tmpdir("op-locks");
+        let db_dir = root.join("db_storage");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut all_keys = HashMap::new();
+        all_keys.insert("sns/sns.db".to_string(), FAKE_KEY_HEX.to_string());
+        all_keys.insert("session/session.db".to_string(), FAKE_KEY_HEX.to_string());
+
+        let cache = DbCache::with_dirs(
+            db_dir,
+            cache_dir.clone(),
+            cache_dir.join("_mtimes.json"),
+            all_keys,
+        )
+        .await
+        .unwrap();
+
+        let sns_a = cache.operation_lock_for("sns/sns.db").await;
+        let sns_b = cache.operation_lock_for("sns/sns.db").await;
+        let session = cache.operation_lock_for("session/session.db").await;
+
+        assert!(
+            Arc::ptr_eq(&sns_a, &sns_b),
+            "same rel_key must share one operation lock"
+        );
+        assert!(
+            !Arc::ptr_eq(&sns_a, &session),
+            "different rel_keys must not block each other"
         );
     }
 }

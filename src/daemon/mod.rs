@@ -59,6 +59,8 @@ async fn async_run() -> Result<()> {
     tokio::fs::create_dir_all(&cli_dir).await?;
     tokio::fs::create_dir_all(config::cache_dir()).await?;
 
+    let _daemon_lock = try_lock_daemon_file(&cli_dir.join("daemon.lock"))?;
+
     let pid = std::process::id();
 
     // 注册 SIGTERM / SIGINT 处理
@@ -123,6 +125,53 @@ async fn async_run() -> Result<()> {
     serve_result?;
 
     Ok(())
+}
+
+#[cfg(unix)]
+struct DaemonFileLock {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for DaemonFileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_daemon_file(path: &std::path::Path) -> Result<DaemonFileLock> {
+    use anyhow::Context;
+    use std::os::fd::AsRawFd;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建 {} 失败", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("打开 daemon lock {} 失败", path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            anyhow::bail!("wx-daemon 已在运行，无法获取 {}", path.display());
+        }
+        return Err(err).with_context(|| format!("锁定 daemon lock {} 失败", path.display()));
+    }
+    Ok(DaemonFileLock { file })
+}
+
+#[cfg(not(unix))]
+struct DaemonFileLock;
+
+#[cfg(not(unix))]
+fn try_lock_daemon_file(_path: &std::path::Path) -> Result<DaemonFileLock> {
+    Ok(DaemonFileLock)
 }
 
 /// 从 all_keys.json 提取 rel_key -> enc_key 映射
@@ -205,5 +254,25 @@ mod tests {
         assert!(!is_biz_msg_db_key("message/biz_message_0.db-wal"));
         assert!(!is_biz_msg_db_key("message/biz_message_0_fts.db"));
         assert!(!is_biz_msg_db_key("message/biz_message_0_resource.db"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_lock_rejects_second_process_instance() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wx-cli-daemon-lock-{}-{}", pid, nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.lock");
+
+        let first = super::try_lock_daemon_file(&path).expect("first lock should succeed");
+        let second = super::try_lock_daemon_file(&path);
+
+        assert!(second.is_err(), "second daemon instance must be rejected");
+        drop(first);
+        super::try_lock_daemon_file(&path).expect("lock should be reusable after drop");
     }
 }
