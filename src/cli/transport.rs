@@ -238,7 +238,7 @@ fn preflight_cli_dir_writable() -> Result<()> {
     }
 }
 
-/// 启动 daemon 进程（自身二进制，设置 WX_DAEMON_MODE=1）
+/// 启动 daemon 进程（自身二进制，设置 WX_DAEMON_MODE=1 和内部 argv marker）
 fn start_daemon() -> Result<()> {
     let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
     let child_pid: u32;
@@ -265,6 +265,7 @@ fn start_daemon() -> Result<()> {
             .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
         let mut cmd = std::process::Command::new(&exe);
         cmd.env("WX_DAEMON_MODE", "1")
+            .arg(crate::daemon_mode::ARG_MARKER)
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio);
@@ -295,6 +296,7 @@ fn start_daemon() -> Result<()> {
             .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
         let child = std::process::Command::new(&exe)
             .env("WX_DAEMON_MODE", "1")
+            .arg(crate::daemon_mode::ARG_MARKER)
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
@@ -675,6 +677,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_daemon_command_matcher_accepts_internal_marker() {
+        assert!(unix_command_matches_daemon(
+            &format!("/opt/deepmem/bin/wx {}\n", crate::daemon_mode::ARG_MARKER),
+            Path::new("/opt/deepmem/bin/wx")
+        ));
+        assert!(unix_command_matches_daemon(
+            &format!("wx {}\n", crate::daemon_mode::ARG_MARKER),
+            Path::new("/opt/deepmem/bin/wx")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_daemon_command_matcher_rejects_foreground_cli_invocations() {
         assert!(!unix_command_matches_daemon(
             "/opt/deepmem/bin/wx sessions --json\n",
@@ -683,6 +698,40 @@ mod tests {
         assert!(!unix_command_matches_daemon(
             "wx daemon status\n",
             Path::new("/opt/deepmem/bin/wx")
+        ));
+    }
+
+    #[test]
+    fn windows_daemon_command_matcher_requires_internal_marker() {
+        assert!(windows_command_matches_daemon(
+            Path::new(r"C:\DeepMem\wx.exe"),
+            Some(&format!(
+                r#""C:\DeepMem\wx.exe" {}"#,
+                crate::daemon_mode::ARG_MARKER
+            )),
+            Path::new(r"c:\deepmem\WX.EXE")
+        ));
+        assert!(!windows_command_matches_daemon(
+            Path::new(r"C:\DeepMem\wx.exe"),
+            Some(r#""C:\DeepMem\wx.exe" sessions --json"#),
+            Path::new(r"C:\DeepMem\wx.exe")
+        ));
+        assert!(!windows_command_matches_daemon(
+            Path::new(r"C:\DeepMem\wx.exe"),
+            None,
+            Path::new(r"C:\DeepMem\wx.exe")
+        ));
+    }
+
+    #[test]
+    fn windows_daemon_command_matcher_rejects_wrong_binary_even_with_marker() {
+        assert!(!windows_command_matches_daemon(
+            Path::new(r"C:\Other\wx.exe"),
+            Some(&format!(
+                r#""C:\Other\wx.exe" {}"#,
+                crate::daemon_mode::ARG_MARKER
+            )),
+            Path::new(r"C:\DeepMem\wx.exe")
         ));
     }
 }
@@ -908,51 +957,129 @@ fn unix_command_matches_daemon(command: &str, expected_exe: &Path) -> bool {
     let Some(exe_name) = expected_exe.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    command == exe_name
-}
-
-#[cfg(windows)]
-fn windows_pid_matches_daemon(pid: u32, expected_exe: Option<&Path>) -> Result<bool> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let Some(expected_exe) = expected_exe else {
-        return Ok(false);
-    };
-    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => handle,
-        Err(_) => return Ok(false),
-    };
-
-    let mut buf = vec![0u16; 260];
-    let mut len = buf.len() as u32;
-    let actual = unsafe {
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(handle);
-        result
-    };
-    if actual.is_err() {
-        return Ok(false);
+    if command == exe_name {
+        return true;
     }
 
-    let actual_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-    Ok(normalize_exe_path(&actual_path) == normalize_exe_path(expected_exe))
+    let mut parts = command.split_whitespace();
+    let Some(program) = parts.next() else {
+        return false;
+    };
+    let Some(marker) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && marker == crate::daemon_mode::ARG_MARKER
+        && (program == expected.as_ref()
+            || program == exe_name
+            || program.ends_with(&format!("/{exe_name}")))
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_command_matches_daemon(
+    actual_path: &Path,
+    command_line: Option<&str>,
+    expected_exe: &Path,
+) -> bool {
+    if normalize_exe_path(actual_path) != normalize_exe_path(expected_exe) {
+        return false;
+    }
+
+    command_line.is_some_and(command_line_has_daemon_marker)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn command_line_has_daemon_marker(command_line: &str) -> bool {
+    command_line
+        .split_whitespace()
+        .map(|arg| arg.trim_matches('"'))
+        .any(|arg| arg == crate::daemon_mode::ARG_MARKER)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_pid_matches_daemon(pid: u32, expected_exe: Option<&Path>) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let Some(expected_exe) = expected_exe else {
+            return Ok(false);
+        };
+        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => handle,
+            Err(_) => return Ok(false),
+        };
+
+        let mut buf = vec![0u16; 260];
+        let mut len = buf.len() as u32;
+        let actual = unsafe {
+            let result = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(handle);
+            result
+        };
+        if actual.is_err() {
+            return Ok(false);
+        }
+
+        let actual_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        // Windows image path alone cannot distinguish a daemon from a foreground
+        // wx command. If command-line inspection is unavailable, fail safe and
+        // refuse automatic termination rather than killing an unproven process.
+        let command_line = windows_process_command_line(pid);
+        return Ok(windows_command_matches_daemon(
+            &actual_path,
+            command_line.as_deref(),
+            expected_exe,
+        ));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        let _ = expected_exe;
+        Ok(false)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_exe_path(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn windows_process_command_line(pid: u32) -> Option<String> {
+    let script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; \
+         if ($null -ne $p) {{ [Console]::Out.Write($p.CommandLine) }}"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let command_line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!command_line.is_empty()).then_some(command_line)
 }
 
 fn terminate_pid(pid: u32) -> Result<()> {
