@@ -5,7 +5,7 @@ pub struct EnsureLock {
     #[cfg(unix)]
     file: std::fs::File,
     #[cfg(windows)]
-    _file: std::fs::File,
+    file: Option<std::fs::File>,
     #[cfg(windows)]
     path: std::path::PathBuf,
 }
@@ -80,17 +80,53 @@ impl Drop for EnsureLock {
 }
 
 #[cfg(windows)]
+const WINDOWS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(windows)]
+const WINDOWS_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(windows)]
 fn acquire_windows_lock_file_blocking(path: &Path) -> Result<EnsureLock> {
+    acquire_windows_lock_file_blocking_with_timeout(
+        path,
+        WINDOWS_LOCK_TIMEOUT,
+        WINDOWS_LOCK_POLL_INTERVAL,
+    )
+}
+
+#[cfg(windows)]
+fn acquire_windows_lock_file_blocking_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Result<EnsureLock> {
+    let started = std::time::Instant::now();
+
     loop {
         match create_windows_lock_file(path) {
             Ok(file) => {
                 return Ok(EnsureLock {
-                    _file: file,
+                    file: Some(file),
                     path: path.to_path_buf(),
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                if started.elapsed() >= timeout {
+                    anyhow::bail!(
+                        "failed to acquire ensure lock {} within {:?}: another wx ensure/restart \
+                         may be running, or a stale lock file exists; if no wx ensure/restart is \
+                         active, remove this lock file",
+                        path.display(),
+                        timeout
+                    );
+                }
+
+                let remaining = timeout.saturating_sub(started.elapsed());
+                let sleep_for = std::cmp::min(poll_interval, remaining);
+                if sleep_for.is_zero() {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(sleep_for);
+                }
             }
             Err(err) => {
                 return Err(err)
@@ -104,7 +140,7 @@ fn acquire_windows_lock_file_blocking(path: &Path) -> Result<EnsureLock> {
 fn acquire_windows_lock_file_once(path: &Path) -> Result<EnsureLock> {
     match create_windows_lock_file(path) {
         Ok(file) => Ok(EnsureLock {
-            _file: file,
+            file: Some(file),
             path: path.to_path_buf(),
         }),
         Err(err) => Err(err).with_context(|| format!("锁定 ensure lock {} 失败", path.display())),
@@ -122,6 +158,7 @@ fn create_windows_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(windows)]
 impl Drop for EnsureLock {
     fn drop(&mut self) {
+        drop(self.file.take());
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -154,5 +191,36 @@ mod tests {
         let _first = EnsureLock::acquire_at(&path).unwrap();
 
         assert!(EnsureLock::try_acquire_at_for_test(&path).is_err());
+    }
+
+    #[test]
+    fn ensure_lock_can_be_reacquired_after_drop() {
+        let dir = temp_test_dir("reacquire");
+        let path = dir.join("daemon.ensure.lock");
+
+        let first = EnsureLock::acquire_at(&path).unwrap();
+        drop(first);
+
+        EnsureLock::try_acquire_at_for_test(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stale_lock_file_returns_actionable_timeout_error() {
+        let dir = temp_test_dir("windows-stale");
+        let path = dir.join("daemon.ensure.lock");
+        std::fs::write(&path, b"stale").unwrap();
+
+        let err = match acquire_windows_lock_file_blocking_with_timeout(
+            &path,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        ) {
+            Ok(_) => panic!("stale lock file should not be acquired"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(err.contains(&path.display().to_string()));
+        assert!(err.contains("stale lock file"));
     }
 }
