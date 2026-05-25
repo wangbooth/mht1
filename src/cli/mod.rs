@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
 
 /// wx — 微信本地数据 CLI
 #[derive(Parser)]
-#[command(name = "wx", version = env!("CARGO_PKG_VERSION"), about = "wx — 微信本地数据 CLI")]
+#[command(name = "wx", version = env!("WX_CLI_DISPLAY_VERSION"), about = "wx — 微信本地数据 CLI")]
 pub struct Cli {
     /// 返回更重的 freshness/source 元数据（如 per-shard latest、cache modes）
     #[arg(long, global = true)]
@@ -341,6 +341,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 显示 DeepMem wx-cli 版本身份
+    Version {
+        /// 输出 JSON（默认文本）
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -556,5 +562,26 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Whoami { json } => whoami::cmd_whoami(json),
         Commands::HasChanges { since, json } => has_changes::cmd_has_changes(since, json),
+        Commands::Version { json } => cmd_version(json),
     }
+}
+
+fn cmd_version(json: bool) -> Result<()> {
+    let identity = crate::version::current_identity();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&identity)?);
+    } else {
+        println!("{}", identity.display_version);
+        println!("flavor: {}", identity.flavor);
+        println!("upstream_version: {}", identity.upstream_version);
+        println!("deepmem_version: {}", identity.deepmem_version);
+        println!("protocol_version: {}", identity.protocol_version);
+        println!("git_sha: {}", identity.git_sha);
+        match identity.git_dirty {
+            Some(dirty) => println!("git_dirty: {dirty}"),
+            None => println!("git_dirty: unknown"),
+        }
+        println!("exe_path: {}", identity.exe_fingerprint.path);
+    }
+    Ok(())
 }
