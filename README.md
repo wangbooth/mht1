@@ -309,9 +309,38 @@ wx history "张三" --json --with-meta | jq '.meta.cache_mode_per_shard'
 
 ```bash
 wx daemon status
+wx daemon status --json
 wx daemon stop
 wx daemon logs --follow
 ```
+
+### DeepMem fork 版本与 daemon 诊断
+
+DeepMem fork 构建的版本号格式为：
+
+```text
+deepmem-<upstream_version>-<deepmem_version>
+```
+
+例如 `Cargo.toml` 中的上游版本是 `0.3.0`，`deepmem-version.txt`
+是 `0.1.0` 时，CLI 显示版本为 `deepmem-0.3.0-0.1.0`。
+
+daemon-backed 的业务命令在发送请求前会检查正在运行的 `wx-daemon`。
+如果 daemon 是旧版、缺少版本身份，或来自旧/失效二进制，`wx-cli` 会先停止它，
+再从当前可执行文件启动新的 daemon，然后继续发送原始请求。若 daemon 身份无法
+确认，业务 IPC 会报错而不是静默转发到不可信的 daemon。
+
+诊断命令：
+
+```bash
+wx version --json
+wx daemon status --json
+```
+
+`wx version --json` 只报告当前 CLI 身份，不连接 daemon。
+`wx daemon status --json` 只做观测，不会启动、停止或重启 daemon；用于检查
+`consistency.status`、`pid_error` 等诊断字段。业务命令完成自动启动/重启后，
+`wx daemon status --json` 应报告 `consistency.status = "ok"`。
 
 ---
 

@@ -46,3 +46,16 @@ cargo build --release
 Always build from `deepmem-custom` for DeepMem, never the upstream `main`
 directly.  The DeepMem daemon install endpoint downloads a pre-built binary
 from a configured URL; that binary must come from this branch.
+
+## Release Rules
+
+- Keep `Cargo.toml` `package.version` aligned with upstream wx-cli.
+- Bump `deepmem-version.txt` for DeepMem fork changes.
+- Build and tag DeepMem releases as `deepmem-<upstream_version>-<deepmem_version>`.
+- After a daemon-backed business command starts or restarts `wx-daemon`, verify:
+
+```bash
+wx daemon status --json
+```
+
+The release candidate should report `consistency.status = "ok"`.
