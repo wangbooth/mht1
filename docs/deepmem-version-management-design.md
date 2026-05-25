@@ -226,6 +226,22 @@ After a daemon-backed business command starts or restarts the daemon,
 
 ## Validation
 
+Implementation validation on 2026-05-25:
+
+- `cargo test`: passed, 191 tests.
+- `cargo check`: passed.
+- `cargo run -- version --json`: passed and reported
+  `deepmem-0.3.0-0.1.0`.
+- Isolated `HOME` `cargo run -- daemon status --json`: passed and reported
+  `running: false` with `consistency.status = "not_running"`.
+- `cargo check --target x86_64-unknown-linux-gnu`: blocked locally because
+  `x86_64-linux-gnu-gcc` is missing for native dependencies such as
+  `zstd-sys` and `libsqlite3-sys`.
+- `cargo check --target x86_64-pc-windows-msvc`: blocked locally because the
+  Windows Rust target/toolchain and MSVC C headers are not installed.
+- Live `sns-feed` validation was skipped to avoid reading real local WeChat
+  data during the automated implementation pass.
+
 Recommended checks:
 
 ```bash
