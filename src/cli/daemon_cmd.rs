@@ -14,25 +14,16 @@ pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
 }
 
 fn cmd_status(json: bool) -> Result<()> {
-    let running = transport::is_alive();
-
     if json {
         let pid_metadata = status_pid_metadata(transport::read_pid_metadata());
-        let daemon_identity = if running {
-            transport::ping_daemon_identity()?
-        } else {
-            None
-        };
-        let payload = status_payload(
-            running,
-            pid_metadata.pid,
-            pid_metadata.error,
+        let payload = status_payload_from_probe(
+            pid_metadata,
             crate::version::current_identity(),
-            daemon_identity,
-            None,
+            transport::probe_daemon_identity(),
         );
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
+        let running = transport::is_alive();
         let pid_metadata = if running {
             transport::read_pid_metadata()
         } else {
@@ -75,6 +66,53 @@ fn human_status_line(
         .map(|pid| pid.to_string())
         .unwrap_or_else(|| "?".into());
     Ok(format!("wx-daemon 运行中 (PID {})", pid))
+}
+
+fn status_payload_from_probe(
+    pid_metadata: StatusPidMetadata,
+    current_cli: VersionIdentity,
+    probe: transport::DaemonProbe,
+) -> serde_json::Value {
+    match probe {
+        transport::DaemonProbe::NotRunning => status_payload(
+            false,
+            pid_metadata.pid,
+            pid_metadata.error,
+            current_cli,
+            None,
+            Some(Consistency {
+                status: ConsistencyStatus::NotRunning,
+                reason: Some("daemon is not running".into()),
+            }),
+        ),
+        transport::DaemonProbe::Legacy => status_payload(
+            true,
+            pid_metadata.pid,
+            pid_metadata.error,
+            current_cli,
+            None,
+            None,
+        ),
+        transport::DaemonProbe::Identity(daemon) => status_payload(
+            true,
+            pid_metadata.pid,
+            pid_metadata.error,
+            current_cli,
+            Some(daemon),
+            None,
+        ),
+        transport::DaemonProbe::Unknown { running, reason } => status_payload(
+            running,
+            pid_metadata.pid,
+            pid_metadata.error,
+            current_cli,
+            None,
+            Some(Consistency {
+                status: ConsistencyStatus::Unknown,
+                reason: Some(reason),
+            }),
+        ),
+    }
 }
 
 fn status_payload(
@@ -301,6 +339,37 @@ mod tests {
         assert_eq!(value["running"], serde_json::json!(true));
         assert_eq!(value["pid"], serde_json::Value::Null);
         assert_eq!(value["pid_error"], "bad pid file");
+    }
+
+    #[test]
+    fn daemon_status_json_marks_unknown_for_daemon_probe_error() {
+        let current = crate::version::current_identity();
+        let value = status_payload_from_probe(
+            status_pid_metadata(Ok(None)),
+            current,
+            transport::DaemonProbe::Unknown {
+                running: true,
+                reason: "malformed daemon identity".into(),
+            },
+        );
+
+        assert_eq!(value["running"], serde_json::json!(true));
+        assert_eq!(value["daemon"], serde_json::Value::Null);
+        assert_eq!(value["consistency"]["status"], "unknown");
+        assert_eq!(value["consistency"]["reason"], "malformed daemon identity");
+    }
+
+    #[test]
+    fn daemon_status_json_uses_not_running_for_absent_daemon_probe() {
+        let current = crate::version::current_identity();
+        let value = status_payload_from_probe(
+            status_pid_metadata(Ok(None)),
+            current,
+            transport::DaemonProbe::NotRunning,
+        );
+
+        assert_eq!(value["running"], serde_json::json!(false));
+        assert_eq!(value["consistency"]["status"], "not_running");
     }
 
     #[test]

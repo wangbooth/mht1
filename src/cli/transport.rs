@@ -24,6 +24,14 @@ pub(crate) struct PidFile {
     pub(crate) identity: Option<crate::version::VersionIdentity>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum DaemonProbe {
+    NotRunning,
+    Legacy,
+    Identity(crate::version::VersionIdentity),
+    Unknown { running: bool, reason: String },
+}
+
 fn default_pid_schema_version() -> u32 {
     1
 }
@@ -386,6 +394,49 @@ mod tests {
 
         assert!(ping_identity_from_response(response).is_err());
     }
+
+    #[test]
+    fn daemon_probe_response_marks_missing_identity_as_legacy() {
+        let response = Response::ok(serde_json::json!({
+            "pong": true,
+        }));
+
+        assert!(matches!(
+            probe_identity_from_response(response),
+            DaemonProbe::Legacy
+        ));
+    }
+
+    #[test]
+    fn daemon_probe_response_marks_malformed_identity_as_unknown() {
+        let response = Response::ok(serde_json::json!({
+            "pong": true,
+            "daemon": {"display_version": 42},
+        }));
+
+        match probe_identity_from_response(response) {
+            DaemonProbe::Unknown { running, reason } => {
+                assert!(running);
+                assert!(reason.contains("解析 daemon 版本身份失败"));
+            }
+            other => panic!("expected unknown probe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn daemon_probe_response_marks_invalid_protocol_as_unknown() {
+        let response = Response::ok(serde_json::json!({
+            "pong": false,
+        }));
+
+        match probe_identity_from_response(response) {
+            DaemonProbe::Unknown { running, reason } => {
+                assert!(running);
+                assert!(reason.contains("pong=true"));
+            }
+            other => panic!("expected unknown probe, got {other:?}"),
+        }
+    }
 }
 
 fn cleanup_ipc_files() {
@@ -404,7 +455,11 @@ fn ping_unix_response() -> Result<Response> {
     use std::os::unix::net::UnixStream;
     let sock_path = config::sock_path();
     if !sock_path.exists() {
-        bail!("daemon socket 不存在: {}", sock_path.display());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("daemon socket 不存在: {}", sock_path.display()),
+        )
+        .into());
     }
     let mut stream = UnixStream::connect(&sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -445,6 +500,7 @@ fn ping_windows_response() -> Result<Response> {
     Ok(resp)
 }
 
+#[allow(dead_code)]
 pub(crate) fn ping_daemon_identity() -> Result<Option<crate::version::VersionIdentity>> {
     #[cfg(unix)]
     {
@@ -457,6 +513,79 @@ pub(crate) fn ping_daemon_identity() -> Result<Option<crate::version::VersionIde
     #[cfg(not(any(unix, windows)))]
     {
         bail!("不支持当前平台")
+    }
+}
+
+pub(crate) fn probe_daemon_identity() -> DaemonProbe {
+    #[cfg(unix)]
+    {
+        return probe_daemon_identity_unix();
+    }
+    #[cfg(windows)]
+    {
+        return probe_daemon_identity_windows();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        DaemonProbe::Unknown {
+            running: false,
+            reason: "不支持当前平台".into(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn probe_daemon_identity_unix() -> DaemonProbe {
+    let sock_path = config::sock_path();
+    if !sock_path.exists() {
+        return DaemonProbe::NotRunning;
+    }
+    match ping_unix_response() {
+        Ok(resp) => probe_identity_from_response(resp),
+        Err(err) if probe_error_means_not_running(&err) => DaemonProbe::NotRunning,
+        Err(err) => DaemonProbe::Unknown {
+            running: probe_error_implies_connected_daemon(&err),
+            reason: err.to_string(),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn probe_daemon_identity_windows() -> DaemonProbe {
+    match ping_windows_response() {
+        Ok(resp) => probe_identity_from_response(resp),
+        Err(err) if probe_error_means_not_running(&err) => DaemonProbe::NotRunning,
+        Err(err) => DaemonProbe::Unknown {
+            running: probe_error_implies_connected_daemon(&err),
+            reason: err.to_string(),
+        },
+    }
+}
+
+fn probe_error_means_not_running(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            )
+        })
+}
+
+fn probe_error_implies_connected_daemon(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some())
+}
+
+fn probe_identity_from_response(resp: Response) -> DaemonProbe {
+    match ping_identity_from_response(resp) {
+        Ok(Some(identity)) => DaemonProbe::Identity(identity),
+        Ok(None) => DaemonProbe::Legacy,
+        Err(err) => DaemonProbe::Unknown {
+            running: true,
+            reason: err.to_string(),
+        },
     }
 }
 
