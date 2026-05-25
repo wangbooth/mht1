@@ -122,10 +122,8 @@ Possible consistency statuses:
 ```json
 {
   "ok": true,
-  "data": {
-    "pong": true,
-    "daemon": { "...": "VersionIdentity" }
-  }
+  "pong": true,
+  "daemon": { "...": "VersionIdentity" }
 }
 ```
 

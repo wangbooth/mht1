@@ -3,7 +3,6 @@ use crate::cli::DaemonCommands;
 use crate::config;
 use crate::version::{Consistency, ConsistencyStatus, VersionIdentity};
 use anyhow::Result;
-use std::path::Path;
 
 pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
     match cmd {
@@ -39,9 +38,7 @@ struct StatusPidMetadata {
     error: Option<String>,
 }
 
-fn status_pid_metadata(
-    pid_metadata: Result<Option<transport::PidFile>>,
-) -> StatusPidMetadata {
+fn status_pid_metadata(pid_metadata: Result<Option<transport::PidFile>>) -> StatusPidMetadata {
     match pid_metadata {
         Ok(metadata) => StatusPidMetadata {
             pid: metadata.map(|metadata| metadata.pid),
@@ -147,14 +144,21 @@ fn status_payload(
 }
 
 fn cmd_stop() -> Result<()> {
-    if !transport::is_alive() {
-        println!("daemon 未运行");
-        return Ok(());
-    }
-
-    transport::stop_daemon()?;
-    println!("已停止 wx-daemon");
+    println!(
+        "{}",
+        cmd_stop_message_with(transport::stop_daemon_with_outcome)?
+    );
     Ok(())
+}
+
+fn cmd_stop_message_with<StopDaemon>(stop_daemon: StopDaemon) -> Result<&'static str>
+where
+    StopDaemon: FnOnce() -> Result<transport::StopDaemonOutcome>,
+{
+    match stop_daemon()? {
+        transport::StopDaemonOutcome::Stopped => Ok("已停止 wx-daemon"),
+        transport::StopDaemonOutcome::NotRunning => Ok("daemon 未运行"),
+    }
 }
 
 /// 静默停止正在跑的 daemon，给"换配置前清理"场景用（如 `wx init --force`）。
@@ -168,46 +172,25 @@ fn cmd_stop() -> Result<()> {
 /// 密钥，不主动 stop 的话下一条 `wx` 命令仍会用老 daemon，造成 `wx whoami`
 /// 显示 daemon vs process 不一致。
 pub fn stop_daemon_silently() {
-    let pid_path = config::pid_path();
-    if !pid_path.exists() {
-        return;
-    }
-
-    let pid: u32 = match pid_for_silent_stop(&pid_path) {
-        Some(p) => p,
-        None => return,
-    };
-
-    #[cfg(unix)]
-    {
-        let ret = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        if ret == 0 {
-            eprintln!("[init] 已停止旧 wx-daemon (PID {})，新配置将在下条 wx 命令时生效", pid);
-        } else {
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno != libc::ESRCH {
-                eprintln!(
-                    "[init] 警告：未能停止 wx-daemon (PID {}, errno {})；\
-                     新配置可能不会立即生效，请手动 `wx daemon stop`",
-                    pid, errno,
-                );
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .output();
-    }
-
-    let _ = std::fs::remove_file(config::sock_path());
-    let _ = std::fs::remove_file(&pid_path);
+    stop_daemon_silently_with(transport::stop_daemon_with_outcome);
 }
 
-fn pid_for_silent_stop(pid_path: &Path) -> Option<u32> {
-    transport::read_daemon_pid(pid_path).ok().flatten()
+fn stop_daemon_silently_with<StopDaemon>(stop_daemon: StopDaemon)
+where
+    StopDaemon: FnOnce() -> Result<transport::StopDaemonOutcome>,
+{
+    match stop_daemon() {
+        Ok(transport::StopDaemonOutcome::Stopped) => {
+            eprintln!("[init] 已停止旧 wx-daemon，新配置将在下条 wx 命令时生效");
+        }
+        Ok(transport::StopDaemonOutcome::NotRunning) => {}
+        Err(err) => {
+            eprintln!(
+                "[init] 警告：未能安全停止 wx-daemon: {err:#}；\
+                 新配置可能不会立即生效，请手动 `wx daemon stop`"
+            );
+        }
+    }
 }
 
 fn cmd_logs(follow: bool, lines: usize) -> Result<()> {
@@ -263,34 +246,6 @@ fn cmd_logs(follow: bool, lines: usize) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_test_dir(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("wx-cli-daemon-cmd-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn silent_stop_pid_reader_accepts_v2_pid_file() {
-        let dir = temp_test_dir("silent-stop-v2");
-        let path = dir.join("daemon.pid");
-        std::fs::write(
-            &path,
-            serde_json::json!({
-                "schema_version": 2,
-                "pid": 4242,
-                "exe": "/tmp/wx",
-                "started_at": "2026-05-25T00:00:00Z",
-                "identity": crate::version::current_identity()
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        assert_eq!(pid_for_silent_stop(&path), Some(4242));
-    }
-
     #[test]
     fn daemon_status_json_marks_not_running() {
         let current = crate::version::current_identity();
@@ -327,14 +282,7 @@ mod tests {
     #[test]
     fn daemon_status_json_can_report_pid_metadata_error() {
         let current = crate::version::current_identity();
-        let value = status_payload(
-            true,
-            None,
-            Some("bad pid file".into()),
-            current,
-            None,
-            None,
-        );
+        let value = status_payload(true, None, Some("bad pid file".into()), current, None, None);
 
         assert_eq!(value["running"], serde_json::json!(true));
         assert_eq!(value["pid"], serde_json::Value::Null);
@@ -376,7 +324,10 @@ mod tests {
     fn human_status_stopped_ignores_bad_pid_metadata() {
         let pid_result = Err(anyhow::anyhow!("bad pid file"));
 
-        assert_eq!(human_status_line(false, pid_result).unwrap(), "wx-daemon 未运行");
+        assert_eq!(
+            human_status_line(false, pid_result).unwrap(),
+            "wx-daemon 未运行"
+        );
     }
 
     #[test]
@@ -387,5 +338,31 @@ mod tests {
             human_status_line(true, pid_result).unwrap(),
             "wx-daemon 运行中 (PID ?)"
         );
+    }
+
+    #[test]
+    fn cmd_stop_delegates_to_transport_even_when_probe_would_be_false() {
+        let called = std::cell::Cell::new(false);
+
+        let message = cmd_stop_message_with(|| {
+            called.set(true);
+            Ok(transport::StopDaemonOutcome::NotRunning)
+        })
+        .unwrap();
+
+        assert!(called.get());
+        assert_eq!(message, "daemon 未运行");
+    }
+
+    #[test]
+    fn silent_stop_uses_transport_safe_stop_and_swallows_errors() {
+        let called = std::cell::Cell::new(false);
+
+        stop_daemon_silently_with(|| {
+            called.set(true);
+            Err(anyhow::anyhow!("unproven pid"))
+        });
+
+        assert!(called.get());
     }
 }

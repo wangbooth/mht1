@@ -30,26 +30,11 @@ impl EnsureLock {
 
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(path)
-                .with_context(|| format!("打开 ensure lock {} 失败", path.display()))?;
-            let flags = if nonblocking {
-                libc::LOCK_EX | libc::LOCK_NB
+            if nonblocking {
+                acquire_unix_lock_file_once(path)
             } else {
-                libc::LOCK_EX
-            };
-            let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(err)
-                    .with_context(|| format!("锁定 ensure lock {} 失败", path.display()));
+                acquire_unix_lock_file_blocking(path)
             }
-            Ok(Self { file })
         }
 
         #[cfg(windows)]
@@ -72,6 +57,92 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn acquire_unix_lock_file_blocking(path: &Path) -> Result<EnsureLock> {
+    acquire_unix_lock_file_blocking_with_timeout(
+        path,
+        ENSURE_LOCK_TIMEOUT,
+        ENSURE_LOCK_POLL_INTERVAL,
+    )
+}
+
+#[cfg(unix)]
+fn acquire_unix_lock_file_blocking_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Result<EnsureLock> {
+    let file = open_unix_lock_file(path)?;
+    let started = std::time::Instant::now();
+
+    loop {
+        match try_flock_exclusive_nonblocking(&file) {
+            Ok(()) => return Ok(EnsureLock { file }),
+            Err(err) if unix_lock_is_busy(&err) => {
+                if started.elapsed() >= timeout {
+                    anyhow::bail!(
+                        "failed to acquire ensure lock {} within {:?}: another wx \
+                         ensure/restart may be running; if no wx ensure/restart is active, retry \
+                         after the owner exits",
+                        path.display(),
+                        timeout
+                    );
+                }
+
+                let remaining = timeout.saturating_sub(started.elapsed());
+                let sleep_for = std::cmp::min(poll_interval, remaining);
+                if sleep_for.is_zero() {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(sleep_for);
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("锁定 ensure lock {} 失败", path.display()))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn acquire_unix_lock_file_once(path: &Path) -> Result<EnsureLock> {
+    let file = open_unix_lock_file(path)?;
+    try_flock_exclusive_nonblocking(&file)
+        .with_context(|| format!("锁定 ensure lock {} 失败", path.display()))?;
+    Ok(EnsureLock { file })
+}
+
+#[cfg(unix)]
+fn open_unix_lock_file(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("打开 ensure lock {} 失败", path.display()))
+}
+
+#[cfg(unix)]
+fn try_flock_exclusive_nonblocking(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn unix_lock_is_busy(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+    )
+}
+
+#[cfg(unix)]
 impl Drop for EnsureLock {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
@@ -79,17 +150,17 @@ impl Drop for EnsureLock {
     }
 }
 
-#[cfg(any(windows, test))]
-const WINDOWS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(windows)]
-const WINDOWS_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+#[cfg(any(unix, windows, test))]
+const ENSURE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(any(unix, windows))]
+const ENSURE_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[cfg(windows)]
 fn acquire_windows_lock_file_blocking(path: &Path) -> Result<EnsureLock> {
     acquire_windows_lock_file_blocking_with_timeout(
         path,
-        WINDOWS_LOCK_TIMEOUT,
-        WINDOWS_LOCK_POLL_INTERVAL,
+        ENSURE_LOCK_TIMEOUT,
+        ENSURE_LOCK_POLL_INTERVAL,
     )
 }
 
@@ -205,8 +276,28 @@ mod tests {
     }
 
     #[test]
-    fn windows_fallback_timeout_covers_daemon_startup_budget_with_margin() {
-        assert!(WINDOWS_LOCK_TIMEOUT >= std::time::Duration::from_secs(30));
+    fn ensure_lock_timeout_covers_daemon_startup_budget_with_margin() {
+        assert!(ENSURE_LOCK_TIMEOUT >= std::time::Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_blocking_acquire_returns_timeout_instead_of_hanging() {
+        let dir = temp_test_dir("unix-timeout");
+        let path = dir.join("daemon.ensure.lock");
+        let _first = EnsureLock::acquire_at(&path).unwrap();
+
+        let err = match acquire_unix_lock_file_blocking_with_timeout(
+            &path,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        ) {
+            Ok(_) => panic!("held ensure lock should not be acquired"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(err.contains(&path.display().to_string()));
+        assert!(err.contains("within"));
     }
 
     #[cfg(windows)]

@@ -10,6 +10,8 @@ use crate::ipc::{Request, Response};
 const STARTUP_TIMEOUT_SECS: u64 = 15;
 #[cfg(unix)]
 const STOP_TIMEOUT_MS: u64 = 2_000;
+#[cfg(windows)]
+const WINDOWS_PING_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PidFile {
@@ -30,6 +32,12 @@ pub(crate) enum DaemonProbe {
     Legacy,
     Identity(crate::version::VersionIdentity),
     Unknown { running: bool, reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopDaemonOutcome {
+    Stopped,
+    NotRunning,
 }
 
 fn default_pid_schema_version() -> u32 {
@@ -174,23 +182,55 @@ fn consistency_from_probe(
 
 /// 停止 daemon（如果正在运行）
 pub fn stop_daemon() -> Result<()> {
+    stop_daemon_with_outcome().map(|_| ())
+}
+
+pub(crate) fn stop_daemon_with_outcome() -> Result<StopDaemonOutcome> {
     let pid_path = config::pid_path();
     let pid_file = read_pid_file(&pid_path)?;
     let daemon_alive = is_alive();
 
+    stop_daemon_from_state(
+        &pid_path,
+        pid_file,
+        daemon_alive,
+        pid_belongs_to_daemon,
+        terminate_pid,
+        cleanup_ipc_files,
+    )
+}
+
+fn stop_daemon_from_state<BelongsToDaemon, TerminatePid, CleanupIpc>(
+    pid_path: &Path,
+    pid_file: Option<PidFile>,
+    daemon_alive: bool,
+    belongs_to_daemon: BelongsToDaemon,
+    terminate_pid: TerminatePid,
+    mut cleanup_ipc: CleanupIpc,
+) -> Result<StopDaemonOutcome>
+where
+    BelongsToDaemon: FnOnce(&PidFile) -> Result<bool>,
+    TerminatePid: FnOnce(u32) -> Result<()>,
+    CleanupIpc: FnMut(),
+{
+    let mut stopped = false;
+
     match pid_file {
         Some(pid_file) => {
-            let belongs = pid_belongs_to_daemon(&pid_file)?;
-            if daemon_alive && !belongs {
-                bail!(
-                    "daemon 正在运行，但 {} 指向的 PID {} 无法确认属于当前 wx-daemon",
-                    pid_path.display(),
-                    pid_file.pid
-                );
+            let belongs = belongs_to_daemon(&pid_file)?;
+            if !belongs {
+                if daemon_alive {
+                    bail!(
+                        "daemon 正在运行，但 {} 指向的 PID {} 无法确认属于当前 wx-daemon",
+                        pid_path.display(),
+                        pid_file.pid
+                    );
+                }
+                cleanup_ipc();
+                return Ok(StopDaemonOutcome::NotRunning);
             }
-            if belongs {
-                terminate_pid(pid_file.pid)?;
-            }
+            terminate_pid(pid_file.pid)?;
+            stopped = true;
         }
         None if daemon_alive => {
             bail!(
@@ -201,8 +241,12 @@ pub fn stop_daemon() -> Result<()> {
         None => {}
     }
 
-    cleanup_ipc_files();
-    Ok(())
+    cleanup_ipc();
+    Ok(if stopped {
+        StopDaemonOutcome::Stopped
+    } else {
+        StopDaemonOutcome::NotRunning
+    })
 }
 
 /// 启动 daemon 前检查 `~/.wx-cli/` 可写，给出比"超时"更明确的错误。
@@ -372,10 +416,6 @@ fn read_pid_file(path: &Path) -> Result<Option<PidFile>> {
     bail!("{} 不是合法的 PID 文件", path.display())
 }
 
-pub(crate) fn read_daemon_pid(path: &Path) -> Result<Option<u32>> {
-    Ok(read_pid_file(path)?.map(|pid_file| pid_file.pid))
-}
-
 pub(crate) fn read_pid_metadata() -> Result<Option<PidFile>> {
     read_pid_file(&config::pid_path())
 }
@@ -422,27 +462,6 @@ mod tests {
         let pid_file = read_pid_file(&path).unwrap().unwrap();
         assert_eq!(pid_file.schema_version, 2);
         assert!(pid_file.identity.is_some());
-    }
-
-    #[test]
-    fn reads_daemon_pid_from_v2_pid_file_for_shared_consumers() {
-        let dir = temp_test_dir("shared-v2-pid");
-        let path = dir.join("daemon.pid");
-        let identity = crate::version::current_identity();
-        std::fs::write(
-            &path,
-            serde_json::json!({
-                "schema_version": 2,
-                "pid": 54321,
-                "exe": "/tmp/wx",
-                "started_at": "2026-05-25T00:00:00Z",
-                "identity": identity
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        assert_eq!(read_daemon_pid(&path).unwrap(), Some(54321));
     }
 
     #[test]
@@ -776,6 +795,90 @@ mod tests {
     }
 
     #[test]
+    fn stop_daemon_from_state_never_terminates_unproven_stale_pid() {
+        let pid_file = PidFile {
+            schema_version: 2,
+            pid: 4242,
+            exe: Some(PathBuf::from("/tmp/wx")),
+            started_at: None,
+            identity: None,
+        };
+        let terminated = std::cell::Cell::new(false);
+        let cleaned = std::cell::Cell::new(false);
+
+        let outcome = stop_daemon_from_state(
+            Path::new("/tmp/daemon.pid"),
+            Some(pid_file),
+            false,
+            |_| Ok(false),
+            |_| {
+                terminated.set(true);
+                Ok(())
+            },
+            || cleaned.set(true),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, StopDaemonOutcome::NotRunning);
+        assert!(!terminated.get());
+        assert!(cleaned.get());
+    }
+
+    #[test]
+    fn stop_daemon_from_state_errors_on_unproven_live_daemon_pid() {
+        let pid_file = PidFile {
+            schema_version: 2,
+            pid: 4242,
+            exe: Some(PathBuf::from("/tmp/wx")),
+            started_at: None,
+            identity: None,
+        };
+        let terminated = std::cell::Cell::new(false);
+        let cleaned = std::cell::Cell::new(false);
+
+        let err = stop_daemon_from_state(
+            Path::new("/tmp/daemon.pid"),
+            Some(pid_file),
+            true,
+            |_| Ok(false),
+            |_| {
+                terminated.set(true);
+                Ok(())
+            },
+            || cleaned.set(true),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("无法确认属于当前 wx-daemon"));
+        assert!(!terminated.get());
+        assert!(!cleaned.get());
+    }
+
+    #[test]
+    fn run_with_timeout_returns_error_instead_of_hanging() {
+        let started = std::time::Instant::now();
+        let err = run_with_timeout(
+            Duration::from_millis(10),
+            "test operation",
+            || -> Result<()> {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn run_with_timeout_returns_inner_result() {
+        let value = run_with_timeout(Duration::from_secs(1), "fast operation", || Ok(42)).unwrap();
+
+        assert_eq!(value, 42);
+    }
+
+    #[test]
     fn current_process_pid_is_not_daemon_pid() {
         assert!(pid_is_current_process(std::process::id()));
     }
@@ -821,6 +924,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_daemon_command_matcher_accepts_internal_marker_path_with_spaces() {
+        assert!(unix_command_matches_daemon(
+            &format!(
+                "/Applications/Deep Mem/bin/wx {}\n",
+                crate::daemon_mode::ARG_MARKER
+            ),
+            Path::new("/Applications/Deep Mem/bin/wx")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_daemon_command_matcher_rejects_foreground_cli_invocations() {
         assert!(!unix_command_matches_daemon(
             "/opt/deepmem/bin/wx sessions --json\n",
@@ -829,6 +944,13 @@ mod tests {
         assert!(!unix_command_matches_daemon(
             "wx daemon status\n",
             Path::new("/opt/deepmem/bin/wx")
+        ));
+        assert!(!unix_command_matches_daemon(
+            &format!(
+                "/Applications/Deep Mem/bin/wx sessions {}\n",
+                crate::daemon_mode::ARG_MARKER
+            ),
+            Path::new("/Applications/Deep Mem/bin/wx")
         ));
     }
 
@@ -931,6 +1053,13 @@ fn ping_windows() -> Result<bool> {
 
 #[cfg(windows)]
 fn ping_windows_response() -> Result<Response> {
+    run_with_timeout(WINDOWS_PING_TIMEOUT, "wx-daemon Windows ping", || {
+        ping_windows_response_blocking()
+    })
+}
+
+#[cfg(windows)]
+fn ping_windows_response_blocking() -> Result<Response> {
     use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
 
     let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
@@ -945,6 +1074,28 @@ fn ping_windows_response() -> Result<Response> {
 
     let resp: Response = serde_json::from_str(&line)?;
     Ok(resp)
+}
+
+#[cfg(any(windows, test))]
+fn run_with_timeout<T, F>(timeout: Duration, label: &'static str, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            bail!("{label} timed out after {timeout:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("{label} worker exited without a result")
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1101,28 +1252,39 @@ fn unix_pid_matches_daemon(pid: u32, expected_exe: Option<&Path>) -> Result<bool
 fn unix_command_matches_daemon(command: &str, expected_exe: &Path) -> bool {
     let command = command.trim();
     let expected = expected_exe.to_string_lossy();
-    if command == expected.as_ref() {
+    let unquoted_command = trim_matching_quotes(command);
+    if unquoted_command == expected.as_ref() {
         return true;
     }
     let Some(exe_name) = expected_exe.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if command == exe_name {
+    if unquoted_command == exe_name {
         return true;
     }
 
-    let mut parts = command.split_whitespace();
-    let Some(program) = parts.next() else {
+    let Some(program) = unix_program_before_daemon_marker(command) else {
         return false;
     };
-    let Some(marker) = parts.next() else {
-        return false;
-    };
-    parts.next().is_none()
-        && marker == crate::daemon_mode::ARG_MARKER
-        && (program == expected.as_ref()
-            || program == exe_name
-            || program.ends_with(&format!("/{exe_name}")))
+    program == expected.as_ref()
+        || program == exe_name
+        || program.ends_with(&format!("/{exe_name}"))
+}
+
+#[cfg(unix)]
+fn unix_program_before_daemon_marker(command: &str) -> Option<&str> {
+    let marker_suffix = format!(" {}", crate::daemon_mode::ARG_MARKER);
+    let program = command.strip_suffix(&marker_suffix)?.trim();
+    let program = trim_matching_quotes(program);
+    (!program.is_empty()).then_some(program)
+}
+
+#[cfg(unix)]
+fn trim_matching_quotes(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
