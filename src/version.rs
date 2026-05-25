@@ -126,24 +126,61 @@ pub fn compare_identity(
             reason: Some("daemon git sha differs from current CLI".into()),
         };
     }
-    if fingerprint_comparable(&current.exe_fingerprint)
-        && fingerprint_comparable(&daemon.exe_fingerprint)
-        && current.exe_fingerprint != daemon.exe_fingerprint
-    {
-        return Consistency {
+    match compare_fingerprint(&current.exe_fingerprint, &daemon.exe_fingerprint) {
+        FingerprintComparison::Match => Consistency {
+            status: ConsistencyStatus::Ok,
+            reason: None,
+        },
+        FingerprintComparison::Mismatch => Consistency {
             status: ConsistencyStatus::StaleBinary,
             reason: Some("daemon executable fingerprint differs from current CLI".into()),
-        };
-    }
-    Consistency {
-        status: ConsistencyStatus::Ok,
-        reason: None,
+        },
+        FingerprintComparison::Unknown => Consistency {
+            status: ConsistencyStatus::Unknown,
+            reason: Some("daemon executable fingerprint cannot be compared".into()),
+        },
     }
 }
 
 #[allow(dead_code)]
-fn fingerprint_comparable(f: &ExeFingerprint) -> bool {
-    f.canonical_path.is_some() || f.size.is_some() || f.mtime_ns.is_some()
+enum FingerprintComparison {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+#[allow(dead_code)]
+fn compare_fingerprint(current: &ExeFingerprint, daemon: &ExeFingerprint) -> FingerprintComparison {
+    let mut compared = false;
+
+    if let (Some(current_path), Some(daemon_path)) =
+        (&current.canonical_path, &daemon.canonical_path)
+    {
+        compared = true;
+        if current_path != daemon_path {
+            return FingerprintComparison::Mismatch;
+        }
+    }
+
+    if let (Some(current_size), Some(daemon_size)) = (current.size, daemon.size) {
+        compared = true;
+        if current_size != daemon_size {
+            return FingerprintComparison::Mismatch;
+        }
+    }
+
+    if let (Some(current_mtime), Some(daemon_mtime)) = (current.mtime_ns, daemon.mtime_ns) {
+        compared = true;
+        if current_mtime != daemon_mtime {
+            return FingerprintComparison::Mismatch;
+        }
+    }
+
+    if compared {
+        FingerprintComparison::Match
+    } else {
+        FingerprintComparison::Unknown
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +256,64 @@ mod tests {
     fn fingerprint_mismatch_is_stale_binary() {
         let current = identity_for_test("0.3.0", "0.1.0", 1, "sha", fingerprint_for_test(2));
         let daemon = identity_for_test("0.3.0", "0.1.0", 1, "sha", fingerprint_for_test(1));
+        assert_eq!(
+            compare_identity(&current, Some(&daemon)).status,
+            ConsistencyStatus::StaleBinary
+        );
+    }
+
+    #[test]
+    fn missing_overlapping_fingerprint_metadata_is_unknown() {
+        let current = identity_for_test("0.3.0", "0.1.0", 1, "sha", fingerprint_for_test(1));
+        let mut daemon_fingerprint = fingerprint_for_test(1);
+        daemon_fingerprint.canonical_path = None;
+        daemon_fingerprint.size = None;
+        daemon_fingerprint.mtime_ns = None;
+        let daemon = identity_for_test("0.3.0", "0.1.0", 1, "sha", daemon_fingerprint);
+
+        assert_eq!(
+            compare_identity(&current, Some(&daemon)).status,
+            ConsistencyStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn matching_size_and_mtime_allows_different_raw_paths() {
+        let mut current_fingerprint = fingerprint_for_test(1);
+        current_fingerprint.path = "current-path".to_string();
+        current_fingerprint.canonical_path = None;
+        let mut daemon_fingerprint = fingerprint_for_test(1);
+        daemon_fingerprint.path = "daemon-path".to_string();
+        daemon_fingerprint.canonical_path = None;
+        let current = identity_for_test("0.3.0", "0.1.0", 1, "sha", current_fingerprint);
+        let daemon = identity_for_test("0.3.0", "0.1.0", 1, "sha", daemon_fingerprint);
+
+        assert_eq!(
+            compare_identity(&current, Some(&daemon)).status,
+            ConsistencyStatus::Ok
+        );
+    }
+
+    #[test]
+    fn size_mismatch_is_stale_binary() {
+        let current = identity_for_test("0.3.0", "0.1.0", 1, "sha", fingerprint_for_test(2));
+        let mut daemon_fingerprint = fingerprint_for_test(2);
+        daemon_fingerprint.size = Some(1);
+        let daemon = identity_for_test("0.3.0", "0.1.0", 1, "sha", daemon_fingerprint);
+
+        assert_eq!(
+            compare_identity(&current, Some(&daemon)).status,
+            ConsistencyStatus::StaleBinary
+        );
+    }
+
+    #[test]
+    fn mtime_mismatch_is_stale_binary() {
+        let current = identity_for_test("0.3.0", "0.1.0", 1, "sha", fingerprint_for_test(2));
+        let mut daemon_fingerprint = fingerprint_for_test(2);
+        daemon_fingerprint.mtime_ns = Some(1);
+        let daemon = identity_for_test("0.3.0", "0.1.0", 1, "sha", daemon_fingerprint);
+
         assert_eq!(
             compare_identity(&current, Some(&daemon)).status,
             ConsistencyStatus::StaleBinary

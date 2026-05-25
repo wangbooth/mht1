@@ -3,6 +3,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=deepmem-version.txt");
     println!("cargo:rerun-if-changed=.git/HEAD");
+    emit_git_head_ref_rerun_hint();
 
     let deepmem_version = std::fs::read_to_string("deepmem-version.txt")
         .map(|s| s.trim().to_string())
@@ -18,6 +19,16 @@ fn main() {
     );
     println!("cargo:rustc-env=WX_CLI_GIT_SHA={git_sha}");
     println!("cargo:rustc-env=WX_CLI_GIT_DIRTY={git_dirty}");
+}
+
+fn emit_git_head_ref_rerun_hint() {
+    let Ok(head) = std::fs::read_to_string(".git/HEAD") else {
+        return;
+    };
+    let Some(head_ref) = head.trim().strip_prefix("ref: ") else {
+        return;
+    };
+    println!("cargo:rerun-if-changed=.git/{head_ref}");
 }
 
 fn git_output(args: &[&str]) -> Option<String> {

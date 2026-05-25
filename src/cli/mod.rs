@@ -571,15 +571,14 @@ fn cmd_version(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&identity)?);
     } else {
-        println!("{}", identity.display_version);
-        println!("flavor: {}", identity.flavor);
-        println!("upstream_version: {}", identity.upstream_version);
-        println!("deepmem_version: {}", identity.deepmem_version);
-        println!("protocol_version: {}", identity.protocol_version);
-        println!("git_sha: {}", identity.git_sha);
+        println!("wx {}", identity.display_version);
+        println!("upstream: {}", identity.upstream_version);
+        println!("deepmem: {}", identity.deepmem_version);
+        println!("protocol: {}", identity.protocol_version);
         match identity.git_dirty {
-            Some(dirty) => println!("git_dirty: {dirty}"),
-            None => println!("git_dirty: unknown"),
+            Some(true) => println!("git: {} dirty", identity.git_sha),
+            Some(false) => println!("git: {}", identity.git_sha),
+            None => println!("git: {} dirty=unknown", identity.git_sha),
         }
         println!("exe_path: {}", identity.exe_fingerprint.path);
     }
