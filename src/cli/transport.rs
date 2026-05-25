@@ -572,6 +572,45 @@ mod tests {
     }
 
     #[test]
+    fn ipc_transport_io_errors_are_retryable() {
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let err: anyhow::Error = std::io::Error::new(kind, "ipc transport failed").into();
+            assert!(
+                is_retryable_transport_error(&err),
+                "expected {kind:?} to be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn response_json_parse_errors_are_retryable() {
+        let err = serde_json::from_str::<Response>("").context("解析 daemon 响应失败");
+        let err = err.unwrap_err();
+
+        assert!(is_retryable_transport_error(&err));
+    }
+
+    #[test]
+    fn non_transport_errors_are_not_retryable() {
+        let err = anyhow::anyhow!("normal application error");
+
+        assert!(!is_retryable_transport_error(&err));
+    }
+
+    #[test]
+    fn daemon_business_response_errors_are_not_retryable() {
+        let err = ensure_successful_response(Response::err("invalid query")).unwrap_err();
+
+        assert!(!is_retryable_transport_error(&err));
+    }
+
+    #[test]
     fn unknown_probe_blocks_business_ipc_without_restart() {
         let consistency = crate::version::Consistency {
             status: crate::version::ConsistencyStatus::Unknown,
@@ -1201,6 +1240,26 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 pub fn send(req: Request) -> Result<Response> {
     ensure_daemon_current()?;
 
+    let resp = match send_raw(req.clone()) {
+        Ok(resp) => resp,
+        Err(first) if is_retryable_transport_error(&first) => {
+            cleanup_ipc_files();
+            ensure_daemon_current().with_context(|| {
+                format!(
+                    "retry after wx-daemon transport failure could not ensure daemon; first error: {first:#}"
+                )
+            })?;
+            send_raw(req).with_context(|| {
+                format!("retry after wx-daemon restart failed; first transport error: {first:#}")
+            })?
+        }
+        Err(err) => return Err(err),
+    };
+
+    ensure_successful_response(resp)
+}
+
+fn send_raw(req: Request) -> Result<Response> {
     #[cfg(unix)]
     {
         send_unix(req)
@@ -1213,6 +1272,33 @@ pub fn send(req: Request) -> Result<Response> {
     {
         bail!("不支持当前平台")
     }
+}
+
+fn ensure_successful_response(resp: Response) -> Result<Response> {
+    if !resp.ok {
+        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
+    }
+    Ok(resp)
+}
+
+fn is_retryable_transport_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| is_retryable_ipc_io_error_kind(io_err.kind()))
+            || cause.downcast_ref::<serde_json::Error>().is_some()
+    })
+}
+
+fn is_retryable_ipc_io_error_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound
+    )
 }
 
 #[cfg(unix)]
@@ -1233,10 +1319,6 @@ fn send_unix(req: Request) -> Result<Response> {
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
-
-    if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
-    }
 
     Ok(resp)
 }
@@ -1260,10 +1342,6 @@ fn send_windows(req: Request) -> Result<Response> {
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
-
-    if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
-    }
 
     Ok(resp)
 }
