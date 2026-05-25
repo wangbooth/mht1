@@ -145,7 +145,7 @@ Old daemons that return only `pong: true` are classified as `legacy`.
 
 The parser remains backward-compatible with old JSON pid files and plain numeric
 pid files. Missing identity means `legacy`. Live `Ping` identity is
-authoritative; pid file identity is diagnostic and fallback metadata.
+authoritative; pid file identity is diagnostic metadata.
 
 ## Lifecycle Ensure
 
@@ -232,8 +232,10 @@ Implementation validation on 2026-05-25:
 - `cargo check`: passed.
 - `cargo run -- version --json`: passed and reported
   `deepmem-0.3.0-0.1.0`.
-- Isolated `HOME` `cargo run -- daemon status --json`: passed and reported
-  `running: false` with `consistency.status = "not_running"`.
+- Isolated `HOME` daemon status smoke: raw `HOME=... cargo run ...` was blocked
+  by rustup toolchain lookup, then passed after preserving the existing
+  `RUSTUP_HOME` and `CARGO_HOME`; it reported `running: false` with
+  `consistency.status = "not_running"`.
 - `cargo check --target x86_64-unknown-linux-gnu`: blocked locally because
   `x86_64-linux-gnu-gcc` is missing for native dependencies such as
   `zstd-sys` and `libsqlite3-sys`.
@@ -250,7 +252,9 @@ cargo check
 cargo check --target x86_64-unknown-linux-gnu
 cargo check --target x86_64-pc-windows-msvc
 cargo run -- version --json
-HOME="$(mktemp -d)" cargo run -- daemon status --json
+cargo build
+tmp_home="$(mktemp -d)"
+HOME="$tmp_home" target/debug/wx daemon status --json
 ```
 
 Live `sns-feed` validation should only be run against intentionally selected

@@ -38,4 +38,6 @@
   - `origin` = 原版 `jackwener/wx-cli`
   - `deepmem` = DeepMemLabs fork，使用 SSH，push 目标
 - 每次 commit 后立刻 push 到 `deepmem`。
-- 打 tag 用 `git tag vX.Y.Z && git push deepmem vX.Y.Z`。
+- DeepMem release tag 用
+  `git tag deepmem-<upstream_version>-<deepmem_version> && git push deepmem deepmem-<upstream_version>-<deepmem_version>`。
+  上游 `vX.Y.Z` tag 只用于区分原版上游 release。
