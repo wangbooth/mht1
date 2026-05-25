@@ -5,18 +5,27 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use super::cache::DbCache;
 use super::query::Names;
 use crate::ipc::{Request, Response};
+use crate::version::VersionIdentity;
 
 /// 启动 IPC server（Unix socket / Windows named pipe）
-pub async fn serve(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
+pub async fn serve(
+    db: Arc<DbCache>,
+    names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    daemon_identity: Arc<VersionIdentity>,
+) -> Result<()> {
     #[cfg(unix)]
-    serve_unix(db, names).await?;
+    serve_unix(db, names, daemon_identity).await?;
     #[cfg(windows)]
-    serve_windows(db, names).await?;
+    serve_windows(db, names, daemon_identity).await?;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
+async fn serve_unix(
+    db: Arc<DbCache>,
+    names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    daemon_identity: Arc<VersionIdentity>,
+) -> Result<()> {
     use tokio::net::UnixListener;
     let sock_path = crate::config::sock_path();
 
@@ -39,9 +48,10 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
         let (stream, _) = listener.accept().await?;
         let db2 = Arc::clone(&db);
         let names2 = Arc::clone(&names);
+        let daemon_identity2 = Arc::clone(&daemon_identity);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection_unix(stream, db2, names2).await {
+            if let Err(e) = handle_connection_unix(stream, db2, names2, daemon_identity2).await {
                 eprintln!("[server] 连接处理错误: {}", e);
             }
         });
@@ -53,6 +63,7 @@ async fn handle_connection_unix(
     stream: tokio::net::UnixStream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    daemon_identity: Arc<VersionIdentity>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -72,7 +83,7 @@ async fn handle_connection_unix(
         }
     };
 
-    let resp = dispatch(req, &db, &names).await;
+    let resp = dispatch(req, &db, &names, &daemon_identity).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
 }
@@ -81,6 +92,7 @@ async fn handle_connection_unix(
 async fn serve_windows(
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    daemon_identity: Arc<VersionIdentity>,
 ) -> Result<()> {
     use interprocess::local_socket::{tokio::prelude::*, GenericNamespaced, ListenerOptions};
 
@@ -96,9 +108,10 @@ async fn serve_windows(
         let conn = listener.accept().await?;
         let db2 = Arc::clone(&db);
         let names2 = Arc::clone(&names);
+        let daemon_identity2 = Arc::clone(&daemon_identity);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection_windows(conn, db2, names2).await {
+            if let Err(e) = handle_connection_windows(conn, db2, names2, daemon_identity2).await {
                 eprintln!("[server] 连接处理错误: {}", e);
             }
         });
@@ -110,6 +123,7 @@ async fn handle_connection_windows(
     conn: interprocess::local_socket::tokio::Stream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    daemon_identity: Arc<VersionIdentity>,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(conn);
     let mut lines = BufReader::new(reader).lines();
@@ -128,12 +142,17 @@ async fn handle_connection_windows(
         }
     };
 
-    let resp = dispatch(req, &db, &names).await;
+    let resp = dispatch(req, &db, &names, &daemon_identity).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
 }
 
-async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
+async fn dispatch(
+    req: Request,
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+    daemon_identity: &VersionIdentity,
+) -> Response {
     use super::query;
     use crate::ipc::Request::*;
 
@@ -146,10 +165,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     };
 
     match req {
-        Ping => Response::ok(serde_json::json!({
-            "pong": true,
-            "daemon": crate::version::current_identity(),
-        })),
+        Ping => ping_response(daemon_identity),
         Sessions {
             limit,
             with_meta,
@@ -383,5 +399,50 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
+    }
+}
+
+fn ping_response(daemon_identity: &VersionIdentity) -> Response {
+    Response::ok(serde_json::json!({
+        "pong": true,
+        "daemon": daemon_identity,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_for_test(path: &str) -> crate::version::VersionIdentity {
+        crate::version::VersionIdentity {
+            flavor: crate::version::FLAVOR.to_string(),
+            upstream_version: crate::version::UPSTREAM_VERSION.to_string(),
+            deepmem_version: crate::version::deepmem_version().to_string(),
+            display_version: crate::version::display_version(),
+            protocol_version: crate::version::PROTOCOL_VERSION,
+            git_sha: "test-sha".to_string(),
+            git_dirty: Some(false),
+            exe_fingerprint: crate::version::ExeFingerprint {
+                path: path.to_string(),
+                canonical_path: Some(path.to_string()),
+                size: Some(1),
+                mtime_ns: Some(2),
+            },
+        }
+    }
+
+    #[test]
+    fn ping_response_uses_captured_daemon_identity() {
+        let captured = identity_for_test("/tmp/captured-daemon");
+        let response = ping_response(&captured);
+        let daemon = response.data.get("daemon").unwrap();
+
+        assert_eq!(
+            daemon
+                .get("exe_fingerprint")
+                .and_then(|fingerprint| fingerprint.get("path"))
+                .and_then(|path| path.as_str()),
+            Some("/tmp/captured-daemon")
+        );
     }
 }

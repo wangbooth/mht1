@@ -62,6 +62,7 @@ async fn async_run() -> Result<()> {
     let _daemon_lock = try_lock_daemon_file(&cli_dir.join("daemon.lock"))?;
 
     let pid = std::process::id();
+    let daemon_identity = Arc::new(crate::version::current_identity());
 
     // 注册 SIGTERM / SIGINT 处理
     setup_signal_handler().await;
@@ -120,7 +121,8 @@ async fn async_run() -> Result<()> {
     let names_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(names)));
 
     // 启动 IPC server（阻塞）
-    let serve_result = server::serve(Arc::clone(&db), Arc::clone(&names_arc)).await;
+    let serve_result =
+        server::serve(Arc::clone(&db), Arc::clone(&names_arc), daemon_identity).await;
     cleanup_ipc_files();
     serve_result?;
 

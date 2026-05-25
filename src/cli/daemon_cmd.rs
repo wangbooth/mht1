@@ -2,6 +2,7 @@ use crate::cli::transport;
 use crate::cli::DaemonCommands;
 use crate::config;
 use anyhow::Result;
+use std::path::Path;
 
 pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
     match cmd {
@@ -57,10 +58,7 @@ pub fn stop_daemon_silently() {
         return;
     }
 
-    let pid: u32 = match std::fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-    {
+    let pid: u32 = match pid_for_silent_stop(&pid_path) {
         Some(p) => p,
         None => return,
     };
@@ -91,6 +89,10 @@ pub fn stop_daemon_silently() {
 
     let _ = std::fs::remove_file(config::sock_path());
     let _ = std::fs::remove_file(&pid_path);
+}
+
+fn pid_for_silent_stop(pid_path: &Path) -> Option<u32> {
+    transport::read_daemon_pid(pid_path).ok().flatten()
 }
 
 fn cmd_logs(follow: bool, lines: usize) -> Result<()> {
@@ -140,4 +142,37 @@ fn cmd_logs(follow: bool, lines: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("wx-cli-daemon-cmd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn silent_stop_pid_reader_accepts_v2_pid_file() {
+        let dir = temp_test_dir("silent-stop-v2");
+        let path = dir.join("daemon.pid");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "schema_version": 2,
+                "pid": 4242,
+                "exe": "/tmp/wx",
+                "started_at": "2026-05-25T00:00:00Z",
+                "identity": crate::version::current_identity()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(pid_for_silent_stop(&path), Some(4242));
+    }
 }
