@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
@@ -22,13 +23,41 @@ fn main() {
 }
 
 fn emit_git_head_ref_rerun_hint() {
-    let Ok(head) = std::fs::read_to_string(".git/HEAD") else {
+    let Some(git_dir) = git_dir() else {
+        return;
+    };
+    let head_path = git_dir.join("HEAD");
+    let Ok(head) = std::fs::read_to_string(&head_path) else {
         return;
     };
     let Some(head_ref) = head.trim().strip_prefix("ref: ") else {
         return;
     };
-    println!("cargo:rerun-if-changed=.git/{head_ref}");
+    println!(
+        "cargo:rerun-if-changed={}",
+        git_dir.join(head_ref).display()
+    );
+}
+
+fn git_dir() -> Option<PathBuf> {
+    let git_path = PathBuf::from(".git");
+    if git_path.is_dir() {
+        return Some(git_path);
+    }
+
+    let git_file = std::fs::read_to_string(&git_path).ok()?;
+    let git_dir = git_file.trim().strip_prefix("gitdir: ")?.trim();
+    let git_dir = PathBuf::from(git_dir);
+    if git_dir.is_absolute() {
+        Some(git_dir)
+    } else {
+        Some(
+            git_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(git_dir),
+        )
+    }
 }
 
 fn git_output(args: &[&str]) -> Option<String> {

@@ -580,7 +580,6 @@ fn cmd_version(json: bool) -> Result<()> {
             Some(false) => println!("git: {}", identity.git_sha),
             None => println!("git: {} dirty=unknown", identity.git_sha),
         }
-        println!("exe_path: {}", identity.exe_fingerprint.path);
     }
     Ok(())
 }
