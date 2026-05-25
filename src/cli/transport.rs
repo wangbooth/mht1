@@ -611,6 +611,98 @@ mod tests {
     }
 
     #[test]
+    fn retryable_transport_failure_reensures_before_single_retry() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let raw_attempts = std::cell::Cell::new(0);
+
+        let resp = send_with_one_retry(
+            Request::Ping,
+            || {
+                events.borrow_mut().push("ensure");
+                Ok(())
+            },
+            |req| {
+                assert!(matches!(req, Request::Ping));
+                events.borrow_mut().push("raw");
+                let attempt = raw_attempts.get();
+                raw_attempts.set(attempt + 1);
+                if attempt == 0 {
+                    Err(
+                        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "first reset")
+                            .into(),
+                    )
+                } else {
+                    Ok(Response::ok(serde_json::json!({})))
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(resp.ok);
+        assert_eq!(raw_attempts.get(), 2);
+        assert_eq!(events.into_inner(), vec!["ensure", "raw", "ensure", "raw"]);
+    }
+
+    #[test]
+    fn retryable_transport_failure_preserves_first_error_when_reensure_fails() {
+        let ensure_attempts = std::cell::Cell::new(0);
+        let raw_attempts = std::cell::Cell::new(0);
+
+        let err = send_with_one_retry(
+            Request::Ping,
+            || {
+                let attempt = ensure_attempts.get();
+                ensure_attempts.set(attempt + 1);
+                if attempt == 0 {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("ensure failed"))
+                }
+            },
+            |_| {
+                raw_attempts.set(raw_attempts.get() + 1);
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "first broken").into())
+            },
+        )
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("could not ensure daemon after transport failure"));
+        assert!(msg.contains("ensure failed"));
+        assert!(msg.contains("first broken"));
+        assert_eq!(ensure_attempts.get(), 2);
+        assert_eq!(raw_attempts.get(), 1);
+    }
+
+    #[test]
+    fn retry_failure_context_does_not_claim_restart() {
+        let raw_attempts = std::cell::Cell::new(0);
+
+        let err = send_with_one_retry(
+            Request::Ping,
+            || Ok(()),
+            |_| {
+                let attempt = raw_attempts.get();
+                raw_attempts.set(attempt + 1);
+                let message = if attempt == 0 {
+                    "first reset"
+                } else {
+                    "second reset"
+                };
+                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, message).into())
+            },
+        )
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("retry after wx-daemon transport failure failed"));
+        assert!(!msg.contains("restart"));
+        assert!(msg.contains("first reset"));
+        assert!(msg.contains("second reset"));
+        assert_eq!(raw_attempts.get(), 2);
+    }
+
+    #[test]
     fn unknown_probe_blocks_business_ipc_without_restart() {
         let consistency = crate::version::Consistency {
             status: crate::version::ConsistencyStatus::Unknown,
@@ -1238,19 +1330,28 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 
 /// 向 daemon 发送请求并返回响应
 pub fn send(req: Request) -> Result<Response> {
-    ensure_daemon_current()?;
+    send_with_one_retry(req, ensure_daemon_current, send_raw)
+}
 
-    let resp = match send_raw(req.clone()) {
+fn send_with_one_retry<EnsureDaemon, SendRaw>(
+    req: Request,
+    mut ensure_daemon: EnsureDaemon,
+    mut send_raw_req: SendRaw,
+) -> Result<Response>
+where
+    EnsureDaemon: FnMut() -> Result<()>,
+    SendRaw: FnMut(Request) -> Result<Response>,
+{
+    ensure_daemon()?;
+
+    let resp = match send_raw_req(req.clone()) {
         Ok(resp) => resp,
         Err(first) if is_retryable_transport_error(&first) => {
-            cleanup_ipc_files();
-            ensure_daemon_current().with_context(|| {
-                format!(
-                    "retry after wx-daemon transport failure could not ensure daemon; first error: {first:#}"
-                )
+            ensure_daemon().with_context(|| {
+                format!("could not ensure daemon after transport failure; first error: {first:#}")
             })?;
-            send_raw(req).with_context(|| {
-                format!("retry after wx-daemon restart failed; first transport error: {first:#}")
+            send_raw_req(req).with_context(|| {
+                format!("retry after wx-daemon transport failure failed; first error: {first:#}")
             })?
         }
         Err(err) => return Err(err),
