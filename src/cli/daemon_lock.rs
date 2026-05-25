@@ -79,8 +79,8 @@ impl Drop for EnsureLock {
     }
 }
 
-#[cfg(windows)]
-const WINDOWS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(any(windows, test))]
+const WINDOWS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(windows)]
 const WINDOWS_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -202,6 +202,11 @@ mod tests {
         drop(first);
 
         EnsureLock::try_acquire_at_for_test(&path).unwrap();
+    }
+
+    #[test]
+    fn windows_fallback_timeout_covers_daemon_startup_budget_with_margin() {
+        assert!(WINDOWS_LOCK_TIMEOUT >= std::time::Duration::from_secs(30));
     }
 
     #[cfg(windows)]
