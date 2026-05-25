@@ -724,6 +724,25 @@ mod tests {
     }
 
     #[test]
+    fn windows_daemon_command_matcher_accepts_no_arg_legacy_daemon_invocations() {
+        assert!(windows_command_matches_daemon(
+            Path::new(r"C:\DeepMem\wx.exe"),
+            Some(r#""C:\DeepMem\wx.exe""#),
+            Path::new(r"c:\deepmem\WX.EXE")
+        ));
+        assert!(windows_command_matches_daemon(
+            Path::new(r"C:\DeepMem\wx.exe"),
+            Some(r"C:\DeepMem\wx.exe"),
+            Path::new(r"C:\DeepMem\wx.exe")
+        ));
+        assert!(windows_command_matches_daemon(
+            Path::new(r"C:\Program Files\DeepMem\wx.exe"),
+            Some(r#""C:\Program Files\DeepMem\wx.exe""#),
+            Path::new(r"C:\Program Files\DeepMem\wx.exe")
+        ));
+    }
+
+    #[test]
     fn windows_daemon_command_matcher_rejects_wrong_binary_even_with_marker() {
         assert!(!windows_command_matches_daemon(
             Path::new(r"C:\Other\wx.exe"),
@@ -985,7 +1004,10 @@ fn windows_command_matches_daemon(
         return false;
     }
 
-    command_line.is_some_and(command_line_has_daemon_marker)
+    command_line.is_some_and(|command_line| {
+        command_line_has_daemon_marker(command_line)
+            || windows_command_line_is_no_arg_invocation(command_line, expected_exe)
+    })
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -994,6 +1016,39 @@ fn command_line_has_daemon_marker(command_line: &str) -> bool {
         .split_whitespace()
         .map(|arg| arg.trim_matches('"'))
         .any(|arg| arg == crate::daemon_mode::ARG_MARKER)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_command_line_is_no_arg_invocation(command_line: &str, expected_exe: &Path) -> bool {
+    let Some((program, rest)) = split_windows_program_from_command_line(command_line) else {
+        return false;
+    };
+    rest.trim().is_empty()
+        && normalize_exe_path(Path::new(&program)) == normalize_exe_path(expected_exe)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_windows_program_from_command_line(command_line: &str) -> Option<(String, &str)> {
+    let command_line = command_line.trim();
+    if command_line.is_empty() {
+        return None;
+    }
+
+    if let Some(after_opening_quote) = command_line.strip_prefix('"') {
+        let closing_quote = after_opening_quote.find('"')?;
+        let program = after_opening_quote[..closing_quote].to_string();
+        let rest = &after_opening_quote[closing_quote + 1..];
+        return Some((program, rest));
+    }
+
+    let split_at = command_line
+        .char_indices()
+        .find_map(|(idx, ch)| ch.is_whitespace().then_some(idx))
+        .unwrap_or(command_line.len());
+    Some((
+        command_line[..split_at].to_string(),
+        &command_line[split_at..],
+    ))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
