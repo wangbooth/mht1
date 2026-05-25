@@ -2,6 +2,7 @@ pub mod attachments;
 pub mod biz_articles;
 pub mod contacts;
 pub mod daemon_cmd;
+pub mod daemon_lock;
 pub mod export;
 pub mod extract;
 pub mod favorites;
