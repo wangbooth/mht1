@@ -87,7 +87,9 @@ pub fn ensure_daemon_current() -> Result<()> {
         stop_daemon()?;
         start_daemon()?;
         verify_current_daemon()?;
+        return Ok(());
     }
+    verify_business_ipc_consistency(&consistency)?;
 
     Ok(())
 }
@@ -103,6 +105,21 @@ fn restart_required(consistency: &crate::version::Consistency) -> bool {
         crate::version::ConsistencyStatus::Legacy
             | crate::version::ConsistencyStatus::StaleVersion
             | crate::version::ConsistencyStatus::StaleBinary
+    )
+}
+
+fn verify_business_ipc_consistency(consistency: &crate::version::Consistency) -> Result<()> {
+    if consistency.status == crate::version::ConsistencyStatus::Ok {
+        return Ok(());
+    }
+
+    bail!(
+        "wx-daemon identity is not verified for business IPC: {:?} ({})",
+        consistency.status,
+        consistency
+            .reason
+            .as_deref()
+            .unwrap_or("no reason reported")
     )
 }
 
@@ -553,6 +570,32 @@ mod tests {
     }
 
     #[test]
+    fn unknown_probe_blocks_business_ipc_without_restart() {
+        let consistency = crate::version::Consistency {
+            status: crate::version::ConsistencyStatus::Unknown,
+            reason: Some("malformed daemon identity".into()),
+        };
+
+        assert!(!restart_required(&consistency));
+        let err = verify_business_ipc_consistency(&consistency).unwrap_err();
+
+        assert!(err.to_string().contains("malformed daemon identity"));
+    }
+
+    #[test]
+    fn not_running_probe_blocks_business_ipc_without_restart() {
+        let consistency = crate::version::Consistency {
+            status: crate::version::ConsistencyStatus::NotRunning,
+            reason: Some("daemon disappeared during probe".into()),
+        };
+
+        assert!(!restart_required(&consistency));
+        let err = verify_business_ipc_consistency(&consistency).unwrap_err();
+
+        assert!(err.to_string().contains("daemon disappeared during probe"));
+    }
+
+    #[test]
     fn verify_current_daemon_probe_accepts_matching_identity() {
         let current = crate::version::current_identity();
 
@@ -597,6 +640,50 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("malformed daemon identity"));
+    }
+
+    #[test]
+    fn current_process_pid_is_not_daemon_pid() {
+        assert!(pid_is_current_process(std::process::id()));
+    }
+
+    #[test]
+    fn pid_belongs_to_daemon_rejects_current_process_pid() {
+        let pid_file = PidFile {
+            schema_version: 2,
+            pid: std::process::id(),
+            exe: std::env::current_exe().ok(),
+            started_at: None,
+            identity: None,
+        };
+
+        assert!(!pid_belongs_to_daemon(&pid_file).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_daemon_command_matcher_accepts_exact_executable_only() {
+        assert!(unix_command_matches_daemon(
+            "/opt/deepmem/bin/wx\n",
+            Path::new("/opt/deepmem/bin/wx")
+        ));
+        assert!(unix_command_matches_daemon(
+            "wx\n",
+            Path::new("/opt/deepmem/bin/wx")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_daemon_command_matcher_rejects_foreground_cli_invocations() {
+        assert!(!unix_command_matches_daemon(
+            "/opt/deepmem/bin/wx sessions --json\n",
+            Path::new("/opt/deepmem/bin/wx")
+        ));
+        assert!(!unix_command_matches_daemon(
+            "wx daemon status\n",
+            Path::new("/opt/deepmem/bin/wx")
+        ));
     }
 }
 
@@ -768,6 +855,10 @@ fn ping_identity_from_response(resp: Response) -> Result<Option<crate::version::
 }
 
 fn pid_belongs_to_daemon(pid_file: &PidFile) -> Result<bool> {
+    if pid_is_current_process(pid_file.pid) {
+        return Ok(false);
+    }
+
     let expected_exe = pid_file
         .exe
         .clone()
@@ -787,6 +878,10 @@ fn pid_belongs_to_daemon(pid_file: &PidFile) -> Result<bool> {
     }
 }
 
+fn pid_is_current_process(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
 #[cfg(unix)]
 fn unix_pid_matches_daemon(pid: u32, expected_exe: Option<&Path>) -> Result<bool> {
     let Some(expected_exe) = expected_exe else {
@@ -800,16 +895,20 @@ fn unix_pid_matches_daemon(pid: u32, expected_exe: Option<&Path>) -> Result<bool
         return Ok(false);
     }
     let command = String::from_utf8_lossy(&output.stdout);
+    Ok(unix_command_matches_daemon(&command, expected_exe))
+}
+
+#[cfg(unix)]
+fn unix_command_matches_daemon(command: &str, expected_exe: &Path) -> bool {
+    let command = command.trim();
     let expected = expected_exe.to_string_lossy();
-    if command.contains(expected.as_ref()) {
-        return Ok(true);
+    if command == expected.as_ref() {
+        return true;
     }
     let Some(exe_name) = expected_exe.file_name().and_then(|name| name.to_str()) else {
-        return Ok(false);
+        return false;
     };
-    Ok(command
-        .split_whitespace()
-        .any(|part| part == exe_name || part.ends_with(&format!("/{}", exe_name))))
+    command == exe_name
 }
 
 #[cfg(windows)]
