@@ -13,9 +13,19 @@ const STOP_TIMEOUT_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PidFile {
+    #[serde(default = "default_pid_schema_version")]
+    schema_version: u32,
     pid: u32,
     #[serde(default)]
     exe: Option<PathBuf>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    identity: Option<crate::version::VersionIdentity>,
+}
+
+fn default_pid_schema_version() -> u32 {
+    1
 }
 
 /// 检查 daemon 是否存活
@@ -212,8 +222,11 @@ fn write_pid_file(pid: u32, exe: &Path) -> Result<()> {
             .with_context(|| format!("创建 {} 失败", parent.display()))?;
     }
     let pid_file = PidFile {
+        schema_version: 2,
         pid,
         exe: Some(exe.to_path_buf()),
+        started_at: Some(chrono::Utc::now().to_rfc3339()),
+        identity: Some(crate::version::current_identity()),
     };
     let content = serde_json::to_string(&pid_file)?;
     std::fs::write(config::pid_path(), content)
@@ -232,11 +245,56 @@ fn read_pid_file(path: &Path) -> Result<Option<PidFile>> {
     }
     if let Ok(pid) = content.trim().parse::<u32>() {
         return Ok(Some(PidFile {
+            schema_version: default_pid_schema_version(),
             pid,
             exe: std::env::current_exe().ok(),
+            started_at: None,
+            identity: None,
         }));
     }
     bail!("{} 不是合法的 PID 文件", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wx-cli-transport-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_plain_numeric_pid_file_as_legacy() {
+        let dir = temp_test_dir("plain-pid");
+        let path = dir.join("daemon.pid");
+        std::fs::write(&path, "12345").unwrap();
+        let pid_file = read_pid_file(&path).unwrap().unwrap();
+        assert_eq!(pid_file.pid, 12345);
+        assert!(pid_file.identity.is_none());
+    }
+
+    #[test]
+    fn parses_v2_pid_file_with_identity() {
+        let dir = temp_test_dir("v2-pid");
+        let path = dir.join("daemon.pid");
+        let identity = crate::version::current_identity();
+        std::fs::write(&path, serde_json::json!({
+            "schema_version": 2,
+            "pid": 12345,
+            "exe": "/tmp/wx",
+            "started_at": "2026-05-25T00:00:00Z",
+            "identity": identity
+        }).to_string()).unwrap();
+        let pid_file = read_pid_file(&path).unwrap().unwrap();
+        assert_eq!(pid_file.schema_version, 2);
+        assert!(pid_file.identity.is_some());
+    }
 }
 
 fn cleanup_ipc_files() {

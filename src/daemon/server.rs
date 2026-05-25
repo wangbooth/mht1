@@ -146,7 +146,10 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     };
 
     match req {
-        Ping => Response::ok(serde_json::json!({ "pong": true })),
+        Ping => Response::ok(serde_json::json!({
+            "pong": true,
+            "daemon": crate::version::current_identity(),
+        })),
         Sessions {
             limit,
             with_meta,
