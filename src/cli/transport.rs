@@ -12,16 +12,16 @@ const STARTUP_TIMEOUT_SECS: u64 = 15;
 const STOP_TIMEOUT_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PidFile {
+pub(crate) struct PidFile {
     #[serde(default = "default_pid_schema_version")]
-    schema_version: u32,
-    pid: u32,
+    pub(crate) schema_version: u32,
+    pub(crate) pid: u32,
     #[serde(default)]
-    exe: Option<PathBuf>,
+    pub(crate) exe: Option<PathBuf>,
     #[serde(default)]
-    started_at: Option<String>,
+    pub(crate) started_at: Option<String>,
     #[serde(default)]
-    identity: Option<crate::version::VersionIdentity>,
+    pub(crate) identity: Option<crate::version::VersionIdentity>,
 }
 
 fn default_pid_schema_version() -> u32 {
@@ -263,6 +263,10 @@ pub(crate) fn read_daemon_pid(path: &Path) -> Result<Option<u32>> {
     Ok(read_pid_file(path)?.map(|pid_file| pid_file.pid))
 }
 
+pub(crate) fn read_pid_metadata() -> Result<Option<PidFile>> {
+    read_pid_file(&config::pid_path())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +346,46 @@ mod tests {
         assert!(parsed.started_at.is_some());
         assert!(parsed.identity.is_some());
     }
+
+    #[test]
+    fn ping_identity_parser_extracts_new_daemon_identity() {
+        let identity = crate::version::current_identity();
+        let response = Response::ok(serde_json::json!({
+            "pong": true,
+            "daemon": identity,
+        }));
+
+        assert!(ping_identity_from_response(response).unwrap().is_some());
+    }
+
+    #[test]
+    fn ping_identity_parser_treats_missing_daemon_as_legacy() {
+        let response = Response::ok(serde_json::json!({
+            "pong": true,
+        }));
+
+        assert!(ping_identity_from_response(response).unwrap().is_none());
+    }
+
+    #[test]
+    fn ping_identity_parser_treats_null_daemon_as_legacy() {
+        let response = Response::ok(serde_json::json!({
+            "pong": true,
+            "daemon": null,
+        }));
+
+        assert!(ping_identity_from_response(response).unwrap().is_none());
+    }
+
+    #[test]
+    fn ping_identity_parser_rejects_malformed_daemon_identity() {
+        let response = Response::ok(serde_json::json!({
+            "pong": true,
+            "daemon": {"display_version": 42},
+        }));
+
+        assert!(ping_identity_from_response(response).is_err());
+    }
 }
 
 fn cleanup_ipc_files() {
@@ -351,10 +395,16 @@ fn cleanup_ipc_files() {
 
 #[cfg(unix)]
 fn ping_unix() -> Result<bool> {
+    let resp = ping_unix_response()?;
+    Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
+}
+
+#[cfg(unix)]
+fn ping_unix_response() -> Result<Response> {
     use std::os::unix::net::UnixStream;
     let sock_path = config::sock_path();
     if !sock_path.exists() {
-        return Ok(false);
+        bail!("daemon socket 不存在: {}", sock_path.display());
     }
     let mut stream = UnixStream::connect(&sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -368,11 +418,17 @@ fn ping_unix() -> Result<bool> {
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line)?;
-    Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
+    Ok(resp)
 }
 
 #[cfg(windows)]
 fn ping_windows() -> Result<bool> {
+    let resp = ping_windows_response()?;
+    Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
+}
+
+#[cfg(windows)]
+fn ping_windows_response() -> Result<Response> {
     use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
 
     let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
@@ -386,7 +442,39 @@ fn ping_windows() -> Result<bool> {
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line)?;
-    Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
+    Ok(resp)
+}
+
+pub(crate) fn ping_daemon_identity() -> Result<Option<crate::version::VersionIdentity>> {
+    #[cfg(unix)]
+    {
+        return ping_identity_from_response(ping_unix_response()?);
+    }
+    #[cfg(windows)]
+    {
+        return ping_identity_from_response(ping_windows_response()?);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        bail!("不支持当前平台")
+    }
+}
+
+fn ping_identity_from_response(resp: Response) -> Result<Option<crate::version::VersionIdentity>> {
+    if !resp.ok {
+        bail!("{}", resp.error.as_deref().unwrap_or("daemon ping 失败"));
+    }
+    if resp.data.get("pong").and_then(|p| p.as_bool()) != Some(true) {
+        bail!("daemon ping 响应缺少 pong=true");
+    }
+    let Some(daemon) = resp.data.get("daemon") else {
+        return Ok(None);
+    };
+    if daemon.is_null() {
+        return Ok(None);
+    }
+    let identity = serde_json::from_value(daemon.clone()).context("解析 daemon 版本身份失败")?;
+    Ok(Some(identity))
 }
 
 fn pid_belongs_to_daemon(pid_file: &PidFile) -> Result<bool> {

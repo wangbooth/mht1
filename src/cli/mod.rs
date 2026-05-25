@@ -352,7 +352,11 @@ enum Commands {
 #[derive(Subcommand)]
 pub enum DaemonCommands {
     /// 查看 daemon 运行状态
-    Status,
+    Status {
+        /// 输出 JSON（默认文本）
+        #[arg(long)]
+        json: bool,
+    },
     /// 停止 daemon
     Stop,
     /// 查看 daemon 日志

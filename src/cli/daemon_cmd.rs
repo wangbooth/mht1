@@ -1,34 +1,72 @@
 use crate::cli::transport;
 use crate::cli::DaemonCommands;
 use crate::config;
+use crate::version::{Consistency, ConsistencyStatus, VersionIdentity};
 use anyhow::Result;
 use std::path::Path;
 
 pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
     match cmd {
-        DaemonCommands::Status => cmd_status(),
+        DaemonCommands::Status { json } => cmd_status(json),
         DaemonCommands::Stop => cmd_stop(),
         DaemonCommands::Logs { follow, lines } => cmd_logs(follow, lines),
     }
 }
 
-fn cmd_status() -> Result<()> {
-    if transport::is_alive() {
-        let pid_path = config::pid_path();
-        let pid = std::fs::read_to_string(&pid_path)
-            .map(|s| {
-                serde_json::from_str::<serde_json::Value>(&s)
-                    .ok()
-                    .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| s.trim().to_string())
-            })
-            .unwrap_or_else(|_| "?".into());
+fn cmd_status(json: bool) -> Result<()> {
+    let running = transport::is_alive();
+    let pid = transport::read_pid_metadata()?.map(|metadata| metadata.pid);
+
+    if json {
+        let daemon_identity = if running {
+            transport::ping_daemon_identity()?
+        } else {
+            None
+        };
+        let payload = status_payload(
+            running,
+            pid,
+            crate::version::current_identity(),
+            daemon_identity,
+            None,
+        );
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else if running {
+        let pid = pid.map(|pid| pid.to_string()).unwrap_or_else(|| "?".into());
         println!("wx-daemon 运行中 (PID {})", pid);
     } else {
         println!("wx-daemon 未运行");
     }
     Ok(())
+}
+
+fn status_payload(
+    running: bool,
+    pid: Option<u32>,
+    current_cli: VersionIdentity,
+    daemon: Option<VersionIdentity>,
+    consistency: Option<Consistency>,
+) -> serde_json::Value {
+    let consistency = consistency.unwrap_or_else(|| {
+        if running {
+            crate::version::compare_identity(&current_cli, daemon.as_ref())
+        } else {
+            Consistency {
+                status: ConsistencyStatus::NotRunning,
+                reason: Some("daemon is not running".into()),
+            }
+        }
+    });
+
+    serde_json::json!({
+        "running": running,
+        "pid": pid,
+        "socket_path": config::sock_path(),
+        "pid_path": config::pid_path(),
+        "current_cli": current_cli,
+        "daemon": daemon,
+        "consistency": consistency,
+    })
 }
 
 fn cmd_stop() -> Result<()> {
@@ -174,5 +212,38 @@ mod tests {
         .unwrap();
 
         assert_eq!(pid_for_silent_stop(&path), Some(4242));
+    }
+
+    #[test]
+    fn daemon_status_json_marks_not_running() {
+        let current = crate::version::current_identity();
+        let value = status_payload(false, None, current, None, None);
+
+        assert_eq!(value["running"], serde_json::json!(false));
+        assert_eq!(value["pid"], serde_json::Value::Null);
+        assert_eq!(value["consistency"]["status"], "not_running");
+    }
+
+    #[test]
+    fn daemon_status_json_marks_legacy_running_without_identity() {
+        let current = crate::version::current_identity();
+        let value = status_payload(true, Some(4242), current, None, None);
+
+        assert_eq!(value["running"], serde_json::json!(true));
+        assert_eq!(value["pid"], serde_json::json!(4242));
+        assert_eq!(value["consistency"]["status"], "legacy");
+    }
+
+    #[test]
+    fn daemon_status_json_marks_stale_version() {
+        let current = crate::version::current_identity();
+        let mut daemon = current.clone();
+        daemon.deepmem_version = "0.0.0".to_string();
+        daemon.display_version =
+            crate::version::display_version_from_parts(&daemon.upstream_version, "0.0.0");
+
+        let value = status_payload(true, Some(4242), current, Some(daemon), None);
+
+        assert_eq!(value["consistency"]["status"], "stale_version");
     }
 }
