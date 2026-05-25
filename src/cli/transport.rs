@@ -52,21 +52,107 @@ pub fn is_alive() -> bool {
     }
 }
 
-/// 确保 daemon 运行，必要时自动启动
-pub fn ensure_daemon() -> Result<()> {
-    if is_alive() {
+/// 确保 daemon 运行且版本身份与当前 CLI 一致，必要时自动启动或重启。
+pub fn ensure_daemon_current() -> Result<()> {
+    let _lock = crate::cli::daemon_lock::EnsureLock::acquire()?;
+
+    if !is_alive() {
+        if let Some(pid_file) = read_pid_file(&config::pid_path())? {
+            if pid_belongs_to_daemon(&pid_file)? {
+                wait_for_daemon_ready()?;
+            } else {
+                cleanup_ipc_files();
+            }
+        }
+    }
+
+    if !is_alive() {
+        eprintln!("启动 wx-daemon...");
+        start_daemon()?;
+        verify_current_daemon()?;
         return Ok(());
     }
-    if let Some(pid_file) = read_pid_file(&config::pid_path())? {
-        if pid_belongs_to_daemon(&pid_file)? {
-            wait_for_daemon_ready()?;
-            return Ok(());
-        }
-        cleanup_ipc_files();
+
+    let current = crate::version::current_identity();
+    let probe = probe_daemon_identity();
+    let consistency = consistency_from_probe(&current, &probe);
+    if restart_required(&consistency) {
+        eprintln!(
+            "wx-daemon 版本已过期，正在重启: {}",
+            consistency
+                .reason
+                .as_deref()
+                .unwrap_or("daemon version identity mismatch")
+        );
+        stop_daemon()?;
+        start_daemon()?;
+        verify_current_daemon()?;
     }
-    eprintln!("启动 wx-daemon...");
-    start_daemon()?;
+
     Ok(())
+}
+
+#[allow(dead_code)]
+fn ensure_daemon() -> Result<()> {
+    ensure_daemon_current()
+}
+
+fn restart_required(consistency: &crate::version::Consistency) -> bool {
+    matches!(
+        consistency.status,
+        crate::version::ConsistencyStatus::Legacy
+            | crate::version::ConsistencyStatus::StaleVersion
+            | crate::version::ConsistencyStatus::StaleBinary
+    )
+}
+
+fn verify_current_daemon() -> Result<()> {
+    let current = crate::version::current_identity();
+    verify_current_daemon_probe(&current, probe_daemon_identity())
+}
+
+fn verify_current_daemon_probe(
+    current: &crate::version::VersionIdentity,
+    probe: DaemonProbe,
+) -> Result<()> {
+    match &probe {
+        DaemonProbe::Legacy => {
+            bail!("wx-daemon started/restarted but still exposes legacy ping response")
+        }
+        DaemonProbe::NotRunning => bail!("wx-daemon started/restarted but is not running"),
+        DaemonProbe::Unknown { reason, .. } => {
+            bail!("wx-daemon started/restarted but identity could not be verified: {reason}")
+        }
+        DaemonProbe::Identity(_) => {}
+    }
+
+    let consistency = consistency_from_probe(current, &probe);
+    if consistency.status != crate::version::ConsistencyStatus::Ok {
+        bail!(
+            "wx-daemon started/restarted but is still inconsistent: {:?} ({})",
+            consistency.status,
+            consistency.reason.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn consistency_from_probe(
+    current: &crate::version::VersionIdentity,
+    probe: &DaemonProbe,
+) -> crate::version::Consistency {
+    match probe {
+        DaemonProbe::NotRunning => crate::version::Consistency {
+            status: crate::version::ConsistencyStatus::NotRunning,
+            reason: Some("daemon is not running".into()),
+        },
+        DaemonProbe::Legacy => crate::version::compare_identity(current, None),
+        DaemonProbe::Identity(daemon) => crate::version::compare_identity(current, Some(daemon)),
+        DaemonProbe::Unknown { reason, .. } => crate::version::Consistency {
+            status: crate::version::ConsistencyStatus::Unknown,
+            reason: Some(reason.clone()),
+        },
+    }
 }
 
 /// 停止 daemon（如果正在运行）
@@ -437,6 +523,81 @@ mod tests {
             other => panic!("expected unknown probe, got {other:?}"),
         }
     }
+
+    #[test]
+    fn restart_required_for_stale_daemon_states() {
+        for status in [
+            crate::version::ConsistencyStatus::Legacy,
+            crate::version::ConsistencyStatus::StaleVersion,
+            crate::version::ConsistencyStatus::StaleBinary,
+        ] {
+            assert!(restart_required(&crate::version::Consistency {
+                status,
+                reason: None,
+            }));
+        }
+    }
+
+    #[test]
+    fn restart_not_required_for_current_absent_or_unknown_daemon_states() {
+        for status in [
+            crate::version::ConsistencyStatus::Ok,
+            crate::version::ConsistencyStatus::NotRunning,
+            crate::version::ConsistencyStatus::Unknown,
+        ] {
+            assert!(!restart_required(&crate::version::Consistency {
+                status,
+                reason: None,
+            }));
+        }
+    }
+
+    #[test]
+    fn verify_current_daemon_probe_accepts_matching_identity() {
+        let current = crate::version::current_identity();
+
+        assert!(
+            verify_current_daemon_probe(&current, DaemonProbe::Identity(current.clone())).is_ok()
+        );
+    }
+
+    #[test]
+    fn verify_current_daemon_probe_rejects_legacy_ping_response() {
+        let current = crate::version::current_identity();
+        let err = verify_current_daemon_probe(&current, DaemonProbe::Legacy).unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("still exposes legacy ping response"));
+    }
+
+    #[test]
+    fn verify_current_daemon_probe_rejects_stale_identity() {
+        let current = crate::version::current_identity();
+        let mut daemon = current.clone();
+        daemon.deepmem_version = "stale".into();
+        daemon.display_version =
+            crate::version::display_version_from_parts(&daemon.upstream_version, "stale");
+
+        let err = verify_current_daemon_probe(&current, DaemonProbe::Identity(daemon)).unwrap_err();
+
+        assert!(err.to_string().contains("still inconsistent"));
+    }
+
+    #[test]
+    fn verify_current_daemon_probe_rejects_unknown_probe() {
+        let current = crate::version::current_identity();
+        let err = verify_current_daemon_probe(
+            &current,
+            DaemonProbe::Unknown {
+                running: true,
+                reason: "malformed daemon identity".into(),
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("malformed daemon identity"));
+    }
 }
 
 fn cleanup_ipc_files() {
@@ -757,7 +918,7 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 
 /// 向 daemon 发送请求并返回响应
 pub fn send(req: Request) -> Result<Response> {
-    ensure_daemon()?;
+    ensure_daemon_current()?;
 
     #[cfg(unix)]
     {
