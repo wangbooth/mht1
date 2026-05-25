@@ -15,9 +15,9 @@ pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
 
 fn cmd_status(json: bool) -> Result<()> {
     let running = transport::is_alive();
-    let pid = transport::read_pid_metadata()?.map(|metadata| metadata.pid);
 
     if json {
+        let pid_metadata = status_pid_metadata(transport::read_pid_metadata());
         let daemon_identity = if running {
             transport::ping_daemon_identity()?
         } else {
@@ -25,24 +25,62 @@ fn cmd_status(json: bool) -> Result<()> {
         };
         let payload = status_payload(
             running,
-            pid,
+            pid_metadata.pid,
+            pid_metadata.error,
             crate::version::current_identity(),
             daemon_identity,
             None,
         );
         println!("{}", serde_json::to_string_pretty(&payload)?);
-    } else if running {
-        let pid = pid.map(|pid| pid.to_string()).unwrap_or_else(|| "?".into());
-        println!("wx-daemon 运行中 (PID {})", pid);
     } else {
-        println!("wx-daemon 未运行");
+        let pid_metadata = if running {
+            transport::read_pid_metadata()
+        } else {
+            Ok(None)
+        };
+        println!("{}", human_status_line(running, pid_metadata)?);
     }
     Ok(())
+}
+
+struct StatusPidMetadata {
+    pid: Option<u32>,
+    error: Option<String>,
+}
+
+fn status_pid_metadata(
+    pid_metadata: Result<Option<transport::PidFile>>,
+) -> StatusPidMetadata {
+    match pid_metadata {
+        Ok(metadata) => StatusPidMetadata {
+            pid: metadata.map(|metadata| metadata.pid),
+            error: None,
+        },
+        Err(err) => StatusPidMetadata {
+            pid: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+fn human_status_line(
+    running: bool,
+    pid_metadata: Result<Option<transport::PidFile>>,
+) -> Result<String> {
+    if !running {
+        return Ok("wx-daemon 未运行".into());
+    }
+    let pid = status_pid_metadata(pid_metadata)
+        .pid
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "?".into());
+    Ok(format!("wx-daemon 运行中 (PID {})", pid))
 }
 
 fn status_payload(
     running: bool,
     pid: Option<u32>,
+    pid_error: Option<String>,
     current_cli: VersionIdentity,
     daemon: Option<VersionIdentity>,
     consistency: Option<Consistency>,
@@ -61,6 +99,7 @@ fn status_payload(
     serde_json::json!({
         "running": running,
         "pid": pid,
+        "pid_error": pid_error,
         "socket_path": config::sock_path(),
         "pid_path": config::pid_path(),
         "current_cli": current_cli,
@@ -217,7 +256,7 @@ mod tests {
     #[test]
     fn daemon_status_json_marks_not_running() {
         let current = crate::version::current_identity();
-        let value = status_payload(false, None, current, None, None);
+        let value = status_payload(false, None, None, current, None, None);
 
         assert_eq!(value["running"], serde_json::json!(false));
         assert_eq!(value["pid"], serde_json::Value::Null);
@@ -227,7 +266,7 @@ mod tests {
     #[test]
     fn daemon_status_json_marks_legacy_running_without_identity() {
         let current = crate::version::current_identity();
-        let value = status_payload(true, Some(4242), current, None, None);
+        let value = status_payload(true, Some(4242), None, current, None, None);
 
         assert_eq!(value["running"], serde_json::json!(true));
         assert_eq!(value["pid"], serde_json::json!(4242));
@@ -242,8 +281,42 @@ mod tests {
         daemon.display_version =
             crate::version::display_version_from_parts(&daemon.upstream_version, "0.0.0");
 
-        let value = status_payload(true, Some(4242), current, Some(daemon), None);
+        let value = status_payload(true, Some(4242), None, current, Some(daemon), None);
 
         assert_eq!(value["consistency"]["status"], "stale_version");
+    }
+
+    #[test]
+    fn daemon_status_json_can_report_pid_metadata_error() {
+        let current = crate::version::current_identity();
+        let value = status_payload(
+            true,
+            None,
+            Some("bad pid file".into()),
+            current,
+            None,
+            None,
+        );
+
+        assert_eq!(value["running"], serde_json::json!(true));
+        assert_eq!(value["pid"], serde_json::Value::Null);
+        assert_eq!(value["pid_error"], "bad pid file");
+    }
+
+    #[test]
+    fn human_status_stopped_ignores_bad_pid_metadata() {
+        let pid_result = Err(anyhow::anyhow!("bad pid file"));
+
+        assert_eq!(human_status_line(false, pid_result).unwrap(), "wx-daemon 未运行");
+    }
+
+    #[test]
+    fn human_status_running_uses_unknown_pid_on_bad_pid_metadata() {
+        let pid_result = Err(anyhow::anyhow!("bad pid file"));
+
+        assert_eq!(
+            human_status_line(true, pid_result).unwrap(),
+            "wx-daemon 运行中 (PID ?)"
+        );
     }
 }
