@@ -14,6 +14,12 @@
 
 ---
 
+> **DeepMem fork notice / 分支说明**
+> 本仓库是 [jackwener/wx-cli](https://github.com/jackwener/wx-cli) 的下游分支（fork），由 DeepMem 维护，作为 DeepMem 产品的微信数据组件进行版本固定与分发；版本号采用 `deepmem-<upstream>-<fork>` 双轨（如 `deepmem-0.3.0-0.1.0`），上游变更定期合并。上游 Apache-2.0 许可证完整保留（见 [LICENSE](LICENSE)）。
+> This repository is a downstream fork of [jackwener/wx-cli](https://github.com/jackwener/wx-cli), maintained by DeepMem for pinned distribution of its WeChat data component. The upstream Apache-2.0 license is preserved.
+
+---
+
 ## AI Agent Skill
 
 通过 [skills CLI](https://github.com/vercel-labs/skills) 一键安装到 Claude Code、Cursor、Codex 等 agent：
