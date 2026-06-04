@@ -15,8 +15,8 @@
 ---
 
 > **Fork notice / 分支说明**
-> 本仓库是 [jackwener/wx-cli](https://github.com/jackwener/wx-cli) 的下游分支（fork），独立维护、定期合并上游变更；发布版本号采用 `deepmem-<upstream>-<fork>` 双轨格式（如 `deepmem-0.3.0-0.1.0`）。上游 Apache-2.0 许可证完整保留（见 [LICENSE](LICENSE)）。
-> This repository is a downstream fork of [jackwener/wx-cli](https://github.com/jackwener/wx-cli), independently maintained with upstream changes merged periodically; release tags follow the `deepmem-<upstream>-<fork>` scheme. The upstream Apache-2.0 license is preserved.
+> 本仓库是 [jackwener/wx-cli](https://github.com/jackwener/wx-cli) 的下游分支（fork），独立维护、定期合并上游变更；发布版本号采用「上游版本 + 分支版本」双轨格式。上游 Apache-2.0 许可证完整保留（见 [LICENSE](LICENSE)）。
+> This repository is a downstream fork of [jackwener/wx-cli](https://github.com/jackwener/wx-cli), independently maintained with upstream changes merged periodically; release tags carry both the upstream version and the fork's own version. The upstream Apache-2.0 license is preserved.
 
 ---
 
@@ -320,16 +320,11 @@ wx daemon stop
 wx daemon logs --follow
 ```
 
-### DeepMem fork 版本与 daemon 诊断
+### Fork 版本与 daemon 诊断
 
-DeepMem fork 构建的版本号格式为：
-
-```text
-deepmem-<upstream_version>-<deepmem_version>
-```
-
-例如 `Cargo.toml` 中的上游版本是 `0.3.0`，`deepmem-version.txt`
-是 `0.1.0` 时，CLI 显示版本为 `deepmem-0.3.0-0.1.0`。
+本 fork 构建的版本号采用「上游版本 + 分支版本」双轨格式，同时包含
+`Cargo.toml` 中的上游版本和本分支自己的版本号，可通过 `wx version --json`
+查看当前 CLI 的完整版本身份。
 
 daemon-backed 的业务命令在发送请求前会检查正在运行的 `wx-daemon`。
 如果 daemon 是旧版、缺少版本身份，或来自旧/失效二进制，`wx-cli` 会先停止它，
